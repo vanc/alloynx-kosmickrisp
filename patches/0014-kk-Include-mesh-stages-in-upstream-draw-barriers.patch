@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vanc <588742+vanc@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 02:38:04 +0000
+Subject: [PATCH 14/23] kk: Include mesh stages in upstream draw barriers
+
+Track task and mesh stages when enabled and make predicated draws visible
+to their consumer stages. Retain the Apple9 indirect mesh requirement.
+---
+ src/kosmickrisp/bridge/vk_to_mtl_map.c      |  3 ++-
+ src/kosmickrisp/vulkan/kk_cmd_draw.c        | 19 ++++++++++++++++---
+ src/kosmickrisp/vulkan/kk_device.c          |  7 +++++--
+ src/kosmickrisp/vulkan/kk_physical_device.c |  3 ++-
+ 4 files changed, 25 insertions(+), 7 deletions(-)
+
+diff --git a/src/kosmickrisp/bridge/vk_to_mtl_map.c b/src/kosmickrisp/bridge/vk_to_mtl_map.c
+index e63c1a0..019fcdf 100644
+--- a/src/kosmickrisp/bridge/vk_to_mtl_map.c
++++ b/src/kosmickrisp/bridge/vk_to_mtl_map.c
+@@ -372,7 +372,8 @@ vk_pipeline_stages_to_mtl_stages(VkPipelineStageFlagBits2 stages, bool is_src,
+       } else if (stage == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) {
+          result |= MTL_STAGE_DISPATCH;
+       } else if (stage == VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT) {
+-         result |= MTL_STAGE_DISPATCH | MTL_STAGE_VERTEX;
++         result |= MTL_STAGE_DISPATCH | MTL_STAGE_VERTEX |
++                   MTL_STAGE_OBJECTS | MTL_STAGE_MESH;
+       } else if (stage == VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT) {
+          result |= MTL_STAGE_DISPATCH;
+       } else if (stage == VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT) {
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index c017306..24b42b3 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -2998,9 +2998,17 @@ kk_draw_mesh(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+          return;
+    }
+ 
+-   /* Count buffers and conditional rendering zero out disabled draws */
+-   if (data->predicate_count > 0 && !kk_predicate_draws(cmd, data))
+-      return;
++   /* Count buffers and conditional rendering zero out disabled draws. */
++   if (data->predicate_count > 0) {
++      if (!kk_predicate_draws(cmd, data))
++         return;
++
++      /* The render encoder consumes the indirect arguments written by the
++       * predicate compute dispatch. */
++      mtl_barrier_after_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
++                               MTL_STAGE_OBJECTS | MTL_STAGE_MESH,
++                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++   }
+ 
+    /* The predicates run as compute and may have ended the render pass */
+    if (cmd->state.gfx.need_to_start_render_pass)
+@@ -3055,6 +3063,11 @@ kk_draw_mesh(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+    }
+    per_draw->task_grid_reset = 0u;
+ 
++   kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_OBJECTS);
++   kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_MESH);
++   if (cmd->state.shaders[MESA_SHADER_FRAGMENT])
++      kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_FRAGMENT);
++
+    uint32_t grid_index = 0u;
+    for (uint32_t i = 0; i < data->draw_count; i++) {
+       uint64_t addr = 0u;
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 58b162b..9725c5a 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -483,8 +483,11 @@ kk_device_make_resources_resident(struct kk_device *dev)
+ enum mtl_stages
+ kk_enabled_stages(struct kk_device *dev)
+ {
+-   /* Check whether ray tracing, mesh shaders or sparse are enabled when we support those. */
+-   return MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT | MTL_STAGE_DISPATCH | MTL_STAGE_BLIT;
++   enum mtl_stages stages =
++      MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT | MTL_STAGE_DISPATCH | MTL_STAGE_BLIT;
++   if (dev->vk.enabled_features.meshShader)
++      stages |= MTL_STAGE_OBJECTS | MTL_STAGE_MESH;
++   return stages;
+ }
+ 
+ /* VK_EXT_debug_utils */
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 98a12e4..f0966d2 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -189,7 +189,8 @@ kk_get_device_extensions(const struct kk_instance *instance,
+       .EXT_load_store_op_none = true,
+       .EXT_map_memory_placed = true,
+       .EXT_memory_budget = true,
+-      /* Only validated on Apple9 (M3) and later */
++      /* The extension requires indirect draws. Metal supports indirect mesh
++       * arguments on Apple9 and later, even though direct mesh works earlier. */
+       .EXT_mesh_shader = KK_EXPERIMENTAL(MESH_SHADER) &&
+                          pdev->info.gpu_apple_family >= 9,
+       .EXT_multi_draw = true,

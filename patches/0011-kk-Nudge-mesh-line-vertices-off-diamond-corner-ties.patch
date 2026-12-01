@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: saltis <127887626+saltignefer@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 13:13:49 +0400
+Subject: [PATCH 11/23] kk: Nudge mesh line vertices off diamond corner ties
+
+Metal breaks diamond-exit ties the D3D way: a pixel diamond owns its
+bottom corner and lower edges, and positions snap to 1/256 of a pixel.
+A vertical line that starts on the boundary between two pixel rows at a
+column center therefore covers the row above, and one that ends there
+leaves that row out, while Vulkan gives the corner to neither diamond.
+
+Move mesh line vertices that land exactly on a top or bottom diamond
+corner left by 1/256 pixel, using the first viewport to find their
+window position. Shifting the whole viewport instead breaks lines that
+run edge to edge horizontally. The pass that already rewrites mesh
+positions is renamed to msl_nir_lower_mesh_position.
+
+Fixes dEQP-VK.mesh_shader.ext.misc.max_lines.
+
+Generated-by: LLM
+(cherry picked from commit d487e17e120d833042a4842530040a96f53c3f56)
+---
+ .../compiler/msl_nir_lower_common.c           | 40 ++++++++++++++++---
+ src/kosmickrisp/compiler/nir_to_msl.h         |  4 +-
+ src/kosmickrisp/vulkan/kk_cmd_buffer.h        |  3 ++
+ src/kosmickrisp/vulkan/kk_cmd_draw.c          | 14 +++++++
+ .../vulkan/kk_nir_lower_descriptors.c         |  6 +++
+ src/kosmickrisp/vulkan/kk_shader.c            |  6 +--
+ 6 files changed, 63 insertions(+), 10 deletions(-)
+
+diff --git a/src/kosmickrisp/compiler/msl_nir_lower_common.c b/src/kosmickrisp/compiler/msl_nir_lower_common.c
+index e76b30a..27d2a4a 100644
+--- a/src/kosmickrisp/compiler/msl_nir_lower_common.c
++++ b/src/kosmickrisp/compiler/msl_nir_lower_common.c
+@@ -899,18 +899,28 @@ find_mesh_position_store(nir_shader *s)
+ }
+ 
+ /* Mesh shaders write positions per vertex and component and may read them
+- * back, so the depth transforms of the hardware vertex stage, see
+- * nir_lower_clip_halfz_dynamic and msl_nir_lower_vs_disabled_depth_clamp_clip,
++ * back, so the position fixups of the hardware vertex stage, the depth
++ * transforms of nir_lower_clip_halfz_dynamic and
++ * msl_nir_lower_vs_disabled_depth_clamp_clip and the line tie nudge below,
+  * apply once the workgroup is done with its vertices. Viewport indices are per
+- * primitive, so the viewport Z transform uses the first viewport.
++ * primitive, so both use the first viewport.
+  */
+ bool
+-msl_nir_lower_mesh_depth(nir_shader *s, bool clip_halfz, bool viewport_z)
++msl_nir_lower_mesh_position(nir_shader *s, bool clip_halfz, bool viewport_z)
+ {
+    assert(s->info.stage == MESA_SHADER_MESH);
+ 
++   /* Metal breaks diamond-exit ties its own way: a diamond owns its bottom
++    * corner, so a line that starts on the boundary between two pixel rows, at
++    * a column center, covers the row above, and one that ends there leaves
++    * that row out. Vulkan gives such a corner to neither diamond. Metal snaps
++    * positions to 1/256 of a pixel, so a vertex that lands on such a corner
++    * moves left by that much, the way Vulkan perturbs endpoints.
++    */
++   bool line_ties = s->info.mesh.primitive_type == MESA_PRIM_LINES;
++
+    nir_intrinsic_instr *pos_store = find_mesh_position_store(s);
+-   if (!(clip_halfz || viewport_z) || !pos_store)
++   if (!(clip_halfz || viewport_z || line_ties) || !pos_store)
+       return false;
+ 
+    nir_function_impl *impl = nir_shader_get_entrypoint(s);
+@@ -959,6 +969,26 @@ msl_nir_lower_mesh_depth(nir_shader *s, bool clip_halfz, bool viewport_z)
+          z = nir_if_phi(b, transformed, z);
+       }
+ 
++      if (line_ties) {
++         nir_def *scale = nir_trim_vector(b, nir_load_viewport_scale(b), 2);
++         nir_def *offset = nir_trim_vector(b, nir_load_viewport_offset(b), 2);
++         nir_def *ndc = nir_fdiv(b, nir_trim_vector(b, pos, 2), w);
++         nir_def *window = nir_fadd(b, nir_fmul(b, ndc, scale), offset);
++         nir_def *subpixel = nir_iand_imm(
++            b, nir_f2i32(b, nir_fround_even(b, nir_fmul_imm(b, window, 256.0))),
++            0xff);
++         nir_def *tie =
++            nir_iand(b, nir_ieq_imm(b, nir_channel(b, subpixel, 0), 0x80),
++                     nir_ieq_imm(b, nir_channel(b, subpixel, 1), 0));
++         /* A zero scale means several viewports, see kk_flush_dynamic_state */
++         tie = nir_iand(b, tie, nir_fneu_imm(b, nir_channel(b, scale, 0), 0.0));
++         nir_def *step = nir_fdiv(b, nir_fmul_imm(b, w, 1.0 / 256.0),
++                                  nir_channel(b, scale, 0));
++         nir_def *x = nir_channel(b, pos, 0);
++         pos = nir_vector_insert_imm(
++            b, pos, nir_bcsel(b, tie, nir_fsub(b, x, step), x), 0);
++      }
++
+       nir_store_per_vertex_output(
+          b, nir_vector_insert_imm(b, pos, z, 2), vertex, zero,
+          .base = nir_intrinsic_base(pos_store), .write_mask = 0xf,
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.h b/src/kosmickrisp/compiler/nir_to_msl.h
+index 2677632..145ed27 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.h
++++ b/src/kosmickrisp/compiler/nir_to_msl.h
+@@ -101,8 +101,8 @@ void msl_nir_lower_clip_cull_distance(nir_shader *nir,
+                                       unsigned num_cull_distances);
+ bool msl_nir_lower_instance_id(nir_shader *nir);
+ bool msl_nir_lower_vs_disabled_depth_clamp_clip(nir_shader *nir);
+-bool msl_nir_lower_mesh_depth(nir_shader *nir, bool clip_halfz,
+-                              bool viewport_z);
++bool msl_nir_lower_mesh_position(nir_shader *nir, bool clip_halfz,
++                                 bool viewport_z);
+ bool msl_nir_lower_fs_combined_depth_clamp_clip(nir_shader *nir);
+ bool msl_nir_lower_multisample_alpha(nir_shader *s, bool alpha_to_coverage,
+                                      bool alpha_to_one);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index 08f46ce..f75ce26 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -41,6 +41,9 @@ struct kk_root_descriptor_table {
+          float clip_z_coeff;
+ 
+          float viewport_z_range[KK_MAX_VIEWPORTS * 2];
++         /* First viewport: window = ndc * scale + offset */
++         float viewport_scale[3];
++         float viewport_offset[3];
+          bool emulate_depth_clamp;
+          bool emulate_viewport_z;
+       } draw;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 79e65d8..fdfb6a5 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1474,6 +1474,20 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+         IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) || IS_DIRTY(RS_DEPTH_CLIP_ENABLE)))
+       kk_flush_vp_state(cmd);
+ 
++   /* Mesh line ties are measured for one viewport. Mesh shaders pick the
++    * viewport per primitive, so with several leave the lines alone, which a
++    * zero scale tells msl_nir_lower_mesh_position. */
++   if ((IS_DIRTY(VP_VIEWPORT_COUNT) || IS_DIRTY(VP_VIEWPORTS)) &&
++       dyn->vp.viewport_count > 0) {
++      const VkViewport *vp = &dyn->vp.viewports[0];
++      desc->root.draw.viewport_scale[0] =
++         dyn->vp.viewport_count == 1 ? vp->width * 0.5f : 0.0f;
++      desc->root.draw.viewport_scale[1] = vp->height * 0.5f;
++      desc->root.draw.viewport_offset[0] = vp->x + vp->width * 0.5f;
++      desc->root.draw.viewport_offset[1] = vp->y + vp->height * 0.5f;
++      desc->root_dirty = true;
++   }
++
+    if (IS_DIRTY(VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE)) {
+       desc->root.draw.clip_z_coeff =
+          dyn->vp.depth_clip_negative_one_to_one ? 0.5f : 0.0f;
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+index 239435b..203187e 100644
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+@@ -418,6 +418,12 @@ try_lower_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
+    case nir_intrinsic_load_clip_z_coeff:
+       return lower_sysval_to_root_table(b, intrin, draw.clip_z_coeff);
+ 
++   case nir_intrinsic_load_viewport_scale:
++      return lower_sysval_to_root_table(b, intrin, draw.viewport_scale);
++
++   case nir_intrinsic_load_viewport_offset:
++      return lower_sysval_to_root_table(b, intrin, draw.viewport_offset);
++
+    case nir_intrinsic_load_is_depth_clamp_emulated_kk: {
+       unsigned offset = kk_root_descriptor_offset(draw.emulate_depth_clamp);
+       b->cursor = nir_instr_remove(&intrin->instr);
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 25fd272..8ccef83 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -202,7 +202,7 @@ static bool kk_is_possible_both_depth_clip_clamp(
+    const struct vk_graphics_pipeline_state *state, bool enabled);
+ 
+ /* Depth transforms of mesh positions the pipeline state may need, see
+- * msl_nir_lower_mesh_depth. Part of the shader key. */
++ * msl_nir_lower_mesh_position. Part of the shader key. */
+ struct kk_mesh_key {
+    bool clip_halfz;
+    bool viewport_z;
+@@ -1393,10 +1393,10 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
+       NIR_PASS(_, nir, kk_nir_lower_descriptors, robustness, 0, NULL);
+    } else if (stage == MESA_SHADER_MESH) {
+       /* After varying linking, which only allows output loads in the TCS.
+-       * The system values the depth transforms read get lowered here. */
++       * The system values the position fixups read get lowered here. */
+       struct kk_mesh_key key = kk_mesh_key(state);
+       bool progress = false;
+-      NIR_PASS(progress, nir, msl_nir_lower_mesh_depth, key.clip_halfz,
++      NIR_PASS(progress, nir, msl_nir_lower_mesh_position, key.clip_halfz,
+                key.viewport_z);
+       if (progress)
+          NIR_PASS(_, nir, kk_nir_lower_descriptors, robustness, 0, NULL);

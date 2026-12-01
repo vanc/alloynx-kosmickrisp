@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: saltis <127887626+saltignefer@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 14:45:14 +0400
+Subject: [PATCH 17/23] kk: Only request shader atomic usage for storage images
+
+Images of formats with atomics got shader write and atomic usage even
+without storage usage, though only storage images can use atomics.
+Metal gives textures with shader write usage sparse texture tier 1,
+whose shader residency queries report the residency of other tiles than
+the mapped ones and ignore the base level of views. Request the usage
+only for storage images, so sampled sparse images of these formats get
+correct residency.
+
+Generated-by: LLM
+(cherry picked from commit 93c7b5afa7185742909e760cb75db2961513cee7)
+---
+ src/kosmickrisp/vulkan/kk_image_layout.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_image_layout.c b/src/kosmickrisp/vulkan/kk_image_layout.c
+index e31bd92..e7c44ad 100644
+--- a/src/kosmickrisp/vulkan/kk_image_layout.c
++++ b/src/kosmickrisp/vulkan/kk_image_layout.c
+@@ -274,8 +274,11 @@ kk_image_layout_init(const struct kk_device *dev, const struct vk_image *image,
+    layout->linear = image->tiling != VK_IMAGE_TILING_OPTIMAL;
+    layout->optimized_layout = kk_image_layout_can_optimize(
+       pdev, usage, image->tiling, image->create_flags, format);
++   /* Atomics need storage usage. Shader write usage also makes Metal report
++    * wrong sparse residency for sampled images. */
+    layout->usage = vk_image_usage_flags_to_mtl_texture_usage(
+-      usage, image->create_flags, supported_format->atomic);
++      usage, image->create_flags,
++      supported_format->atomic && (usage & VK_IMAGE_USAGE_STORAGE_BIT));
+    layout->create_flags = image->create_flags;
+    layout->format.pipe = format;
+    layout->format.mtl = supported_format->mtl_pixel_format;

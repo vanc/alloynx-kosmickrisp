@@ -1,0 +1,453 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: saltis <127887626+saltignefer@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 13:24:54 +0400
+Subject: [PATCH 12/23] kk: Launch mesh grids without task shader in chunks
+
+Metal silently drops a mesh grid when a dimension exceeds 65535 or
+bits(x) + bits(y) + bits(z) > 22, both for draws without object stage
+and for grids an object function launches, while grids of fewer than
+2^20 threadgroups always run. The object grid of a draw has no such
+limit.
+
+Give mesh pipelines without task shader a synthetic object stage. Every
+draw launches a few one-thread object threadgroups, as many as a direct
+draw needs or 8 for indirect ones, enough for 2^22 workgroups. Object
+threadgroup k reads the group counts through the per-draw data, which
+points at the VkDrawMeshTasksIndirectCommandEXT, and launches chunk k
+of the grid: whole Z slices, or row ranges of one slice, in linear
+workgroup order so the primitive order holds. It passes the chunk base
+and the group counts in a 32 byte payload, from which the mesh shader
+derives WorkGroupID, NumWorkGroups and GlobalInvocationID. Count
+buffers and conditional rendering keep zeroing disabled draws, so their
+object threadgroups launch nothing.
+
+The grid a task workgroup emits is still a single Metal grid, so
+maxMeshWorkGroupTotalCount stays below 2^20.
+
+Fixes dEQP-VK.mesh_shader.ext.misc.many_mesh_work_groups_{x,y,z}.
+
+Generated-by: LLM
+(cherry picked from commit 58cb5cdd1e88ec531088ba25b00551d5722bca1a)
+---
+ src/kosmickrisp/vulkan/kk_cmd_buffer.h      |  4 +
+ src/kosmickrisp/vulkan/kk_cmd_draw.c        | 30 ++++++-
+ src/kosmickrisp/vulkan/kk_device.h          |  4 +
+ src/kosmickrisp/vulkan/kk_device_lib.c      | 80 +++++++++++++++++-
+ src/kosmickrisp/vulkan/kk_physical_device.c | 17 ++--
+ src/kosmickrisp/vulkan/kk_shader.c          | 93 +++++++++++++++++++--
+ src/kosmickrisp/vulkan/kk_shader.h          | 42 ++++++++++
+ 7 files changed, 252 insertions(+), 18 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index f75ce26..11df972 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -105,6 +105,10 @@ struct kk_per_draw_data {
+    uint64_t task_invocations_query;
+    uint64_t mesh_invocations_query;
+    uint64_t mesh_primitives_query;
++
++   /* Group counts of a mesh draw without task shader, which the synthetic
++    * object stage reads. See KK_MESH_GRID_MAX_CHUNKS. */
++   uint64_t mesh_grid_addr;
+ };
+ 
+ struct kk_attachment {
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index fdfb6a5..35d1fbc 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -2925,6 +2925,21 @@ kk_draw_mesh(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+    assert(data->mesh);
+    kk_flush_gfx_state(cmd);
+ 
++   /* Without task shader, the synthetic object stage reads the group counts
++    * of every draw from memory and launches the grid in chunks, see
++    * KK_MESH_GRID_MAX_CHUNKS. Direct draws launch the chunks they need,
++    * indirect ones the most a grid within the limits can need. */
++   bool chunked = cmd->state.shaders[MESA_SHADER_TASK] == NULL;
++   uint32_t chunks = KK_MESH_GRID_MAX_CHUNKS;
++   if (chunked && !data->indirect) {
++      assert(data->draw_count == 1u);
++      chunks = kk_mesh_grid_chunks(data->mesh_draws[0].groupCountX,
++                                   data->mesh_draws[0].groupCountY,
++                                   data->mesh_draws[0].groupCountZ);
++      if (unlikely(!kk_convert_to_indirect_draw(cmd, data)))
++         return;
++   }
++
+    /* Count buffers and conditional rendering zero out disabled draws */
+    if (data->predicate_count > 0 && !kk_predicate_draws(cmd, data))
+       return;
+@@ -2945,6 +2960,8 @@ kk_draw_mesh(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+       if (shader && shader->info.uses_per_draw_data)
+          upload_mask |= BITFIELD_BIT(stage);
+    }
++   if (chunked)
++      upload_mask |= BITFIELD_BIT(MESA_SHADER_TASK);
+ 
+    struct kk_per_draw_data *per_draw = &cmd->state.gfx.per_draw_data;
+    const struct vk_dynamic_graphics_state *dyn =
+@@ -2965,6 +2982,12 @@ kk_draw_mesh(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+ 
+    mtl_render_encoder *enc = cs_get_render(cmd);
+    for (uint32_t i = 0; i < data->draw_count; i++) {
++      uint64_t addr = 0u;
++      if (data->indirect)
++         addr = data->indirect_command.addr +
++                (uint64_t)i * data->indirect_command.stride;
++      per_draw->mesh_grid_addr = chunked ? addr : 0u;
++
+       u_foreach_bit(view, view_mask ? view_mask : 1u) {
+          if (upload_mask) {
+             struct kk_draw_data draw_data = {};
+@@ -2972,9 +2995,10 @@ kk_draw_mesh(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+             kk_upload_per_draw_data(cmd, upload_mask, i, &draw_data, false);
+          }
+ 
+-         if (data->indirect) {
+-            uint64_t addr = data->indirect_command.addr +
+-                            (uint64_t)i * data->indirect_command.stride;
++         if (chunked) {
++            struct mtl_size grid = {chunks, 1u, 1u};
++            mtl_draw_mesh_threadgroups(enc, grid, task_threads, mesh_threads);
++         } else if (data->indirect) {
+             mtl_draw_mesh_threadgroups_indirect(enc, addr, task_threads,
+                                                 mesh_threads);
+          } else {
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index 349d846..eca07d0 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -107,6 +107,10 @@ struct kk_device {
+    /* Mesh outputs that do not fit in threadgroup memory, see
+     * MSL_MESH_STAGING_SIZE */
+    struct kk_bo *mesh_staging;
++
++   /* Object stage of mesh pipelines without task shader, see
++    * KK_MESH_GRID_MAX_CHUNKS */
++   mtl_library *mesh_grid_object;
+    util_once_flag heap_init_once;
+ 
+    bool gpu_capture_active;
+diff --git a/src/kosmickrisp/vulkan/kk_device_lib.c b/src/kosmickrisp/vulkan/kk_device_lib.c
+index 8651af3..74f3723 100644
+--- a/src/kosmickrisp/vulkan/kk_device_lib.c
++++ b/src/kosmickrisp/vulkan/kk_device_lib.c
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include "kk_cmd_buffer.h"
+ #include "kk_device.h"
+ #include "kk_physical_device.h"
+ #include "kk_shader.h"
+@@ -61,10 +62,83 @@ fail:
+    return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
+ }
+ 
++/* Object stage of mesh pipelines without task shader, see
++ * KK_MESH_GRID_MAX_CHUNKS. Threadgroup k reads the group counts through the
++ * per-draw data, which points at the VkDrawMeshTasksIndirectCommandEXT, and
++ * launches chunk k. The %u are the index of mesh_grid_addr in the per-draw
++ * data, the chunk size and the payload offsets.
++ */
++static const char mesh_grid_object_msl[] =
++   "#include <metal_stdlib>\n"
++   "using namespace metal;\n"
++   "struct Buffer { uint64_t contents[1]; };\n"
++   "[[object]] void kk_mesh_grid_object(\n"
++   "    object_data uchar *kk_payload [[payload]],\n"
++   "    mesh_grid_properties kk_mesh_grid,\n"
++   "    uint3 kk_chunk [[threadgroup_position_in_grid]],\n"
++   "    constant Buffer &per_draw [[buffer(2)]])\n"
++   "{\n"
++   "    uint3 n = uint3(*(const device packed_uint3 *)per_draw.contents[%u]);\n"
++   "    const uint chunk_groups = %uu;\n"
++   "    uint k = kk_chunk.x;\n"
++   "    uint3 grid = uint3(0u);\n"
++   "    uint base_y = 0u, base_z = 0u;\n"
++   "    if (n.x != 0u && n.y != 0u && n.z != 0u) {\n"
++   "        ulong slice = ulong(n.x) * n.y;\n"
++   "        if (slice <= chunk_groups) {\n"
++   "            uint slices = min(uint(chunk_groups / slice), 65535u);\n"
++   "            base_z = k * slices;\n"
++   "            if (base_z < n.z)\n"
++   "                grid = uint3(n.x, n.y, min(slices, n.z - base_z));\n"
++   "        } else {\n"
++   "            uint rows = max(chunk_groups / n.x, 1u);\n"
++   "            uint chunks_per_slice = (n.y + rows - 1u) / rows;\n"
++   "            base_z = k / chunks_per_slice;\n"
++   "            base_y = (k %% chunks_per_slice) * rows;\n"
++   "            if (base_z < n.z)\n"
++   "                grid = uint3(n.x, min(rows, n.y - base_y), 1u);\n"
++   "        }\n"
++   "    }\n"
++   "    *(object_data uint *)&kk_payload[%u] = base_y;\n"
++   "    *(object_data uint *)&kk_payload[%u] = base_z;\n"
++   "    *(object_data packed_uint3 *)&kk_payload[%u] = n;\n"
++   "    kk_mesh_grid.set_threadgroups_per_grid(grid);\n"
++   "}\n";
++
++static VkResult
++build_mesh_grid_object(struct kk_device *dev)
++{
++   struct kk_physical_device *pdev = kk_device_physical(dev);
++
++   char msl[sizeof(mesh_grid_object_msl) + 64];
++   ASSERTED int len = snprintf(
++      msl, sizeof(msl), mesh_grid_object_msl,
++      (unsigned)(offsetof(struct kk_per_draw_data, mesh_grid_addr) / 8u),
++      KK_MESH_GRID_CHUNK_GROUPS, KK_MESH_GRID_PAYLOAD_BASE,
++      KK_MESH_GRID_PAYLOAD_BASE + 4u, KK_MESH_GRID_PAYLOAD_COUNTS);
++   assert(len > 0 && len < sizeof(msl));
++
++   dev->mesh_grid_object = mtl_new_library(
++      dev->mtl_compiler_handle, msl, pdev->info.msl_version, MTL_MATH_MODE_FAST,
++      MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++   return dev->mesh_grid_object ? VK_SUCCESS
++                                : vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
++}
++
+ VkResult
+ kk_device_init_lib(struct kk_device *dev)
+ {
+-   return build_precompiled_shaders(dev);
++   VkResult result = build_precompiled_shaders(dev);
++   if (result != VK_SUCCESS)
++      return result;
++
++   if (dev->vk.enabled_features.meshShader) {
++      result = build_mesh_grid_object(dev);
++      if (result != VK_SUCCESS)
++         kk_device_finish_lib(dev);
++   }
++
++   return result;
+ }
+ 
+ void
+@@ -72,4 +146,8 @@ kk_device_finish_lib(struct kk_device *dev)
+ {
+    for (uint32_t i = 0; i < LIBKK_NUM_PROGRAMS; ++i)
+       mtl_release(dev->precompiled_cache.shaders[i].pipeline);
++   if (dev->mesh_grid_object) {
++      mtl_release(dev->mesh_grid_object);
++      dev->mesh_grid_object = NULL;
++   }
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 4eed513..1211136 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -856,13 +856,16 @@ kk_get_device_properties(
+ 
+       /* VK_EXT_mesh_shader. Metal allows 256 vertices, 512 primitives and
+        * 32 KiB of output per mesh threadgroup, and no more than 124 varying
+-       * components, the position included. Threadgroup memory plus mesh output may not exceed
+-       * 60 KiB, so mesh outputs are staged in device memory when a threadgroup
+-       * copy does not fit, see msl_mesh_device_staging. Object functions
+-       * reserve 16 bytes of threadgroup memory. Metal silently drops mesh
+-       * grids, from draws and from object functions alike, of 2^20
+-       * threadgroups or more. The object grid of a draw has no such limit.
+-       * Some of these values are below the Vulkan minimums, which is why mesh
++       * components, the position included. Threadgroup memory plus mesh output
++       * may not exceed 60 KiB, so mesh outputs are staged in device memory when
++       * a threadgroup copy does not fit, see msl_mesh_device_staging. Object
++       * functions reserve 16 bytes of threadgroup memory. Metal silently drops
++       * mesh grids of 2^20 threadgroups or more, from draws and from object
++       * functions alike. The object grid of a draw has no such limit, so
++       * draws without task shader launch their grid in chunks, see
++       * KK_MESH_GRID_MAX_CHUNKS, but the grid a task workgroup emits stays a
++       * single Metal grid, which bounds the mesh workgroup count. Some of
++       * these values are below the Vulkan minimums, which is why mesh
+        * shaders are experimental. Multiview draws once per view, see
+        * kk_draw_mesh, but render pass clears go through vertex amplification,
+        * which bounds the view count. */
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 8ccef83..da101b4 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -503,6 +503,71 @@ kk_nir_lower_mesh_indirect_slots(nir_shader *nir)
+                                      nir_metadata_none, NULL);
+ }
+ 
++static bool
++lower_mesh_global_invocation_id(nir_builder *b, nir_intrinsic_instr *intr,
++                                UNUSED void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_load_global_invocation_id)
++      return false;
++
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *size = nir_imm_ivec3(b, b->shader->info.workgroup_size[0],
++                                 b->shader->info.workgroup_size[1],
++                                 b->shader->info.workgroup_size[2]);
++   nir_def *id = nir_iadd(b, nir_imul(b, nir_load_workgroup_id(b), size),
++                          nir_load_local_invocation_id(b));
++   nir_def_replace(&intr->def, nir_u2uN(b, id, intr->def.bit_size));
++   return true;
++}
++
++static bool
++lower_mesh_grid_sysvals(nir_builder *b, nir_intrinsic_instr *intr,
++                        UNUSED void *data)
++{
++   switch (intr->intrinsic) {
++   case nir_intrinsic_load_workgroup_id: {
++      /* Keep the load, it is the position in the chunk */
++      b->cursor = nir_after_instr(&intr->instr);
++      nir_def *base = nir_load_task_payload(b, 2, 32, nir_imm_int(b, 0),
++                                            .base = KK_MESH_GRID_PAYLOAD_BASE,
++                                            .align_mul = 4u);
++      nir_def *id =
++         nir_iadd(b, &intr->def,
++                  nir_vec3(b, nir_imm_int(b, 0), nir_channel(b, base, 0),
++                           nir_channel(b, base, 1)));
++      nir_def_rewrite_uses_after(&intr->def, id);
++      return true;
++   }
++   case nir_intrinsic_load_num_workgroups: {
++      b->cursor = nir_before_instr(&intr->instr);
++      nir_def *counts = nir_load_task_payload(
++         b, 3, 32, nir_imm_int(b, 0), .base = KK_MESH_GRID_PAYLOAD_COUNTS,
++         .align_mul = 4u);
++      nir_def_replace(&intr->def, counts);
++      return true;
++   }
++   default:
++      return false;
++   }
++}
++
++/* A mesh shader without task shader runs in chunks launched by the synthetic
++ * object stage, see KK_MESH_GRID_MAX_CHUNKS. The Metal threadgroup position
++ * and grid size are those of the chunk, so derive the Vulkan workgroup ID,
++ * group counts and global invocation ID from the payload. The device staging
++ * slot keeps using the Metal values, see mesh_device_staging_var.
++ */
++bool
++kk_nir_lower_mesh_grid(nir_shader *nir)
++{
++   assert(nir->info.stage == MESA_SHADER_MESH);
++   bool progress = nir_shader_intrinsics_pass(
++      nir, lower_mesh_global_invocation_id, nir_metadata_control_flow, NULL);
++   progress |= nir_shader_intrinsics_pass(nir, lower_mesh_grid_sysvals,
++                                          nir_metadata_control_flow, NULL);
++   return progress;
++}
++
+ /* Lowering for the mesh stage, the counterpart of kk_lower_hw_vs */
+ static void
+ kk_lower_hw_mesh(nir_shader *nir)
+@@ -1796,19 +1861,28 @@ kk_compile_mesh_pipeline(struct kk_device *device, struct kk_shader *holder)
+                                                          data->entrypoint_name);
+    }
+ 
++   /* Without task shader, the mesh grid goes through the synthetic object
++    * stage, see KK_MESH_GRID_MAX_CHUNKS */
++   struct mtl_size task_local_size = info->mesh.task_local_size;
++   uint32_t payload_size = align(MAX2(info->mesh.payload_size, 16u), 16u);
++   if (!functions[0]) {
++      functions[0] = mtl_new_library_function_descriptor(
++         device->mesh_grid_object, "kk_mesh_grid_object");
++      task_local_size = (struct mtl_size){1u, 1u, 1u};
++      payload_size = KK_MESH_GRID_PAYLOAD_SIZE;
++   }
++
+    descriptor = mtl_new_mesh_render_pipeline_descriptor();
+-   if (functions[0])
+-      mtl_mesh_render_pipeline_descriptor_set_object_shader(descriptor,
+-                                                            functions[0]);
++   mtl_mesh_render_pipeline_descriptor_set_object_shader(descriptor,
++                                                         functions[0]);
+    mtl_mesh_render_pipeline_descriptor_set_mesh_shader(descriptor,
+                                                        functions[1]);
+    mtl_mesh_render_pipeline_descriptor_set_fragment_shader(descriptor,
+                                                            functions[2]);
+    mtl_mesh_render_pipeline_descriptor_set_threads_per_threadgroup(
+-      descriptor, info->mesh.task_local_size, info->mesh.mesh_local_size);
+-   if (functions[0])
+-      mtl_mesh_render_pipeline_descriptor_set_payload_length(
+-         descriptor, align(MAX2(info->mesh.payload_size, 16u), 16u));
++      descriptor, task_local_size, info->mesh.mesh_local_size);
++   mtl_mesh_render_pipeline_descriptor_set_payload_length(descriptor,
++                                                          payload_size);
+ 
+    for (uint8_t i = 0; i < MAX_DRAW_BUFFERS; ++i) {
+       if (info->vs.rt_formats[i] != MTL_PIXEL_FORMAT_INVALID)
+@@ -2159,9 +2233,14 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+                                   VK_SHADER_STAGE_GEOMETRY_BIT);
+ 
+       msl_preprocess_nir_workarounds(nir, pdev->settings.disabled_workarounds);
++      bool io_lowered = nir->info.io_lowered;
+       kk_lower_nir(dev, nir, emulated_stage, info->robustness,
+                    info->set_layout_count, info->set_layouts, state, features);
+ 
++      if (!io_lowered && nir->info.stage == MESA_SHADER_MESH &&
++          (info->flags & VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT))
++         NIR_PASS(_, nir, kk_nir_lower_mesh_grid);
++
+       if (nir->info.stage == MESA_SHADER_VERTEX)
+          vertex_robustness = info->robustness;
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+index 23849bd..b687147 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -47,6 +47,47 @@ kk_tess_info_merge(struct kk_tess_info a, struct kk_tess_info b)
+    return out;
+ }
+ 
++/* Metal silently drops a mesh grid when a dimension exceeds 65535 or
++ * bits(x) + bits(y) + bits(z) > 22, with bits(n) = floor(log2(n)) + 1, from a
++ * draw without object stage and from an object function alike. Grids of fewer
++ * than 2^20 threadgroups always run, and the object grid of a draw has no such
++ * limit. Mesh pipelines without task shader therefore get a synthetic object
++ * stage, see kk_device_lib.c, whose threadgroup k launches chunk k of the
++ * grid: whole Z slices when an XY slice fits in a chunk, else a range of rows
++ * of one slice. Chunks follow the linear workgroup order, which keeps the
++ * primitive order, and a grid of up to 2^22 workgroups needs no more than 8 of
++ * them. The mesh shader adds the chunk base to its workgroup ID and reads
++ * NumWorkGroups from the payload, see kk_nir_lower_mesh_grid.
++ */
++#define KK_MESH_GRID_MAX_CHUNKS   8u
++#define KK_MESH_GRID_CHUNK_GROUPS ((1u << 20) - 1u)
++
++/* Synthetic payload: uint base_y, uint base_z, packed_uint3 group counts */
++#define KK_MESH_GRID_PAYLOAD_BASE   0u
++#define KK_MESH_GRID_PAYLOAD_COUNTS 8u
++#define KK_MESH_GRID_PAYLOAD_SIZE   32u
++
++/* Chunks of a grid, must match the synthetic object stage. Grids beyond the
++ * limits get the chunks of the largest grid. */
++static inline uint32_t
++kk_mesh_grid_chunks(uint32_t x, uint32_t y, uint32_t z)
++{
++   if (x == 0u || y == 0u || z == 0u)
++      return 0u;
++
++   uint64_t slice = (uint64_t)x * y;
++   uint64_t chunks;
++   if (slice <= KK_MESH_GRID_CHUNK_GROUPS) {
++      uint32_t slices =
++         MIN2(KK_MESH_GRID_CHUNK_GROUPS / (uint32_t)slice, 65535u);
++      chunks = DIV_ROUND_UP(z, slices);
++   } else {
++      uint32_t rows = MAX2(KK_MESH_GRID_CHUNK_GROUPS / x, 1u);
++      chunks = (uint64_t)z * DIV_ROUND_UP(y, rows);
++   }
++   return MIN2(chunks, KK_MESH_GRID_MAX_CHUNKS);
++}
++
+ struct kk_shader_info {
+    mesa_shader_stage stage;
+    bool uses_per_draw_data;
+@@ -192,6 +233,7 @@ bool kk_nir_add_device_barrier_workaround(nir_shader *nir);
+ 
+ bool kk_nir_lower_poly(struct nir_shader *nir);
+ bool kk_nir_lower_mesh_queries(nir_shader *nir);
++bool kk_nir_lower_mesh_grid(nir_shader *nir);
+ bool kk_nir_lower_null_images(nir_shader *nir);
+ 
+ bool kk_nir_lower_textures(nir_shader *nir);

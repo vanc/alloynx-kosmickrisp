@@ -1,0 +1,812 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: saltis <127887626+saltignefer@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 14:45:23 +0400
+Subject: [PATCH 19/23] kk: Look up storage image residency in a table written
+ at bind time
+
+Storage textures need shader write usage, which gives them sparse
+texture tier 1. Their Metal residency queries report the residency of
+other tiles than the mapped ones, for example a 512x256 R16 texture with
+only tile (1, 0) mapped reports tile (0, 1) resident, and ignore the
+base level of views. A read only texture mapped to the same heap pages
+would report correct residency, but once a shader contains any sparse
+operation, even one that never runs, its reads of small mip levels of
+tier 1 textures, such as a 128x128 R16 level 0, fault or return
+garbage. Storage image residency therefore cannot use Metal sparse
+operations at all.
+
+Give sparse residency images with storage usage a table with one bit
+per page of their opaque address space, after a header with the tile
+size and the first page and tile count of each level. Sparse binds set
+and clear the bits of the pages they map and unmap. Storage image
+descriptors point at the table, along with the base level and layer of
+the view, and residency queries of storage images look the texel up:
+the page of its tile, or the first page of the mip tail. Storage images
+without a table are resident.
+
+Sampled residency of images that also have storage usage stays wrong.
+
+Generated-by: LLM
+(cherry picked from commit ce8c547923f16a365159a26445a330a15b6130a8)
+---
+ src/kosmickrisp/vulkan/kk_descriptor_set.c    |  13 +-
+ .../vulkan/kk_descriptor_set_layout.c         |   3 +
+ src/kosmickrisp/vulkan/kk_descriptor_types.h  |  23 +-
+ src/kosmickrisp/vulkan/kk_image.c             |  14 +
+ src/kosmickrisp/vulkan/kk_image.h             |   5 +
+ .../vulkan/kk_nir_lower_descriptors.c         | 111 +++++++-
+ src/kosmickrisp/vulkan/kk_queue.c             |  29 +-
+ src/kosmickrisp/vulkan/kk_queue.h             |   5 +
+ src/kosmickrisp/vulkan/kk_sparse.c            | 250 ++++++++++++++++--
+ src/kosmickrisp/vulkan/kk_sparse.h            |  45 +++-
+ 10 files changed, 465 insertions(+), 33 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set.c b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+index c817d18..900d0c8 100644
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set.c
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+@@ -13,6 +13,7 @@
+ #include "kk_descriptor_set_layout.h"
+ #include "kk_device.h"
+ #include "kk_entrypoints.h"
++#include "kk_image.h"
+ #include "kk_image_view.h"
+ #include "kk_physical_device.h"
+ #include "kk_sampler.h"
+@@ -167,6 +168,16 @@ get_storage_image_view_desc(
+ 
+       assert(view->planes[plane].storage_gpu_resource_id);
+       desc.image_gpu_resource_id = view->planes[plane].storage_gpu_resource_id;
++
++      const struct kk_image *image =
++         container_of(view->vk.image, struct kk_image, vk);
++      const struct kk_bo *table =
++         image->planes[view->planes[plane].image_plane].residency_table;
++      if (table) {
++         desc.residency_table_addr = table->gpu;
++         desc.residency_base_level = view->vk.base_mip_level;
++         desc.residency_base_layer = view->vk.base_array_layer;
++      }
+    }
+ 
+    assert(sizeof(desc) <= dst_size);
+@@ -229,7 +240,7 @@ write_buffer_view_desc(struct kk_descriptor_set *set,
+                        const VkBufferView bufferView, uint32_t binding,
+                        uint32_t elem)
+ {
+-   struct kk_storage_image_descriptor desc = {};
++   struct kk_texel_buffer_descriptor desc = {};
+    if (bufferView != VK_NULL_HANDLE) {
+       VK_FROM_HANDLE(kk_buffer_view, view, bufferView);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c b/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c
+index 74f9d5e..552b2d2 100644
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c
+@@ -44,6 +44,9 @@ kk_descriptor_stride_align_for_type(
+ 
+    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
++      *stride = *alignment = sizeof(struct kk_texel_buffer_descriptor);
++      break;
++
+    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+       *stride = *alignment = sizeof(struct kk_storage_image_descriptor);
+       break;
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_types.h b/src/kosmickrisp/vulkan/kk_descriptor_types.h
+index 3c0f8b8..bbef978 100644
+--- a/src/kosmickrisp/vulkan/kk_descriptor_types.h
++++ b/src/kosmickrisp/vulkan/kk_descriptor_types.h
+@@ -36,11 +36,32 @@ static_assert(sizeof(struct kk_sampled_image_descriptor) == 64,
+ 
+ struct kk_storage_image_descriptor {
+    uint64_t image_gpu_resource_id;
++
++   /* Sparse residency of the image, 0 if it has none, and the first level and
++    * layer of the view in it. See kk_sparse_residency_table. */
++   uint64_t residency_table_addr;
++   uint32_t residency_base_level;
++   uint32_t residency_base_layer;
++   uint64_t pad_to_power_2;
+ };
+ 
+-static_assert(sizeof(struct kk_storage_image_descriptor) == 8,
++static_assert(sizeof(struct kk_storage_image_descriptor) == 32,
+               "kk_storage_image_descriptor has no holes");
+ 
++/* Texel buffers have no residency, so they keep the short descriptor. Its
++ * resource ID is where image intrinsics expect it. */
++struct kk_texel_buffer_descriptor {
++   uint64_t image_gpu_resource_id;
++};
++
++static_assert(sizeof(struct kk_texel_buffer_descriptor) == 8,
++              "kk_texel_buffer_descriptor has no holes");
++static_assert(offsetof(struct kk_texel_buffer_descriptor,
++                       image_gpu_resource_id) ==
++                 offsetof(struct kk_storage_image_descriptor,
++                          image_gpu_resource_id),
++              "image intrinsics load both the same way");
++
+ /* This has to match nir_address_format_64bit_bounded_global */
+ struct kk_buffer_address {
+    uint64_t base_addr;
+diff --git a/src/kosmickrisp/vulkan/kk_image.c b/src/kosmickrisp/vulkan/kk_image.c
+index 4f613da..8586bb7 100644
+--- a/src/kosmickrisp/vulkan/kk_image.c
++++ b/src/kosmickrisp/vulkan/kk_image.c
+@@ -7,6 +7,7 @@
+ 
+ #include "kk_image.h"
+ 
++#include "kk_bo.h"
+ #include "kk_device.h"
+ #include "kk_device_memory.h"
+ #include "kk_entrypoints.h"
+@@ -702,6 +703,9 @@ kk_image_plane_finish(struct kk_device *dev, struct kk_image_plane *plane,
+       mtl_release(plane->mtl_handle);
+    if (plane->mtl_handle_array != NULL)
+       mtl_release(plane->mtl_handle_array);
++   if (plane->residency_table != NULL)
++      kk_destroy_bo(dev, plane->residency_table);
++   free(plane->residency_cpu);
+ }
+ 
+ static void
+@@ -741,6 +745,16 @@ kk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
+       return result;
+    }
+ 
++   if ((image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) &&
++       (image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
++      result = kk_image_plane_init_residency_table(dev, &image->planes[0]);
++      if (result != VK_SUCCESS) {
++         kk_image_finish(dev, image, pAllocator);
++         vk_free2(&dev->vk.alloc, pAllocator, image);
++         return result;
++      }
++   }
++
+    /* Metal requires the sparse texture itself to be resident for its mapped
+     * tiles to be accessible */
+    if (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)
+diff --git a/src/kosmickrisp/vulkan/kk_image.h b/src/kosmickrisp/vulkan/kk_image.h
+index 1281d8c..ebde048 100644
+--- a/src/kosmickrisp/vulkan/kk_image.h
++++ b/src/kosmickrisp/vulkan/kk_image.h
+@@ -54,6 +54,11 @@ struct kk_image_plane {
+    mtl_texture *mtl_handle;
+    /* Metal handle with 2D array type for 3D images */
+    mtl_texture *mtl_handle_array;
++   /* Sparse residency of storage images, see kk_sparse_residency_table. Binds
++    * update the CPU copy, and the queue copies it to the table after the
++    * waits of the bind. */
++   struct kk_bo *residency_table;
++   struct kk_sparse_residency_table *residency_cpu;
+    uint64_t addr;
+ };
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+index 203187e..a0ca02e 100644
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+@@ -10,6 +10,7 @@
+ #include "kk_descriptor_set.h"
+ #include "kk_descriptor_set_layout.h"
+ #include "kk_shader.h"
++#include "kk_sparse.h"
+ 
+ #include "kosmickrisp/compiler/nir_to_msl.h"
+ 
+@@ -360,6 +361,110 @@ load_resource_deref_desc(nir_builder *b, unsigned num_components,
+                           offset_B, ctx);
+ }
+ 
++static nir_def *
++load_residency_table(nir_builder *b, nir_def *table, unsigned offset_B)
++{
++   return nir_load_global(b, 1, 32, nir_iadd_imm(b, table, offset_B));
++}
++
++static nir_def *
++load_residency_table_array(nir_builder *b, nir_def *table, unsigned offset_B,
++                           nir_def *index)
++{
++   nir_def *offset = nir_u2u64(b, nir_imul_imm(b, index, sizeof(uint32_t)));
++   return load_residency_table(b, nir_iadd(b, table, offset), offset_B);
++}
++
++/* A one component sparse image load only queries residency, see
++ * msl_nir_lower_sparse. Look the texel up in the residency table of the
++ * image, see kk_sparse_residency_table. Images without one are resident. */
++static bool
++lower_image_residency(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   const struct lower_descriptors_ctx *ctx = data;
++   if (intr->intrinsic != nir_intrinsic_image_deref_sparse_load ||
++       intr->def.num_components != 1)
++      return false;
++
++   b->cursor = nir_before_instr(&intr->instr);
++
++   /* Texel buffers have no residency table, nor room for its address in
++    * their descriptor, see kk_texel_buffer_descriptor. They are resident. */
++   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
++   if (dim == GLSL_SAMPLER_DIM_BUF) {
++      nir_def_replace(&intr->def, nir_imm_int(b, 1));
++      return true;
++   }
++
++   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
++   nir_def *coord = intr->src[1].ssa;
++   nir_def *x = nir_channel(b, coord, 0);
++   nir_def *y = nir_channel(b, coord, 1);
++
++   /* Sparse residency images are 2D, cube or multisampled. Cube faces and
++    * layers are 2D array layers, and the third coordinate of cube and cube
++    * array images is layer * 6 + face already. */
++   nir_def *layer = nir_imm_int(b, 0);
++   if (dim == GLSL_SAMPLER_DIM_CUBE || nir_intrinsic_image_array(intr))
++      layer = nir_channel(b, coord, 2);
++   nir_def *lod =
++      dim == GLSL_SAMPLER_DIM_MS ? nir_imm_int(b, 0) : intr->src[3].ssa;
++
++   nir_def *table = load_resource_deref_desc(
++      b, 1, 64, deref,
++      offsetof(struct kk_storage_image_descriptor, residency_table_addr), ctx);
++   nir_def *base = load_resource_deref_desc(
++      b, 2, 32, deref,
++      offsetof(struct kk_storage_image_descriptor, residency_base_level), ctx);
++
++   nir_def *resident;
++   nir_push_if(b, nir_ine_imm(b, table, 0));
++   {
++      nir_def *level = nir_iadd(b, lod, nir_channel(b, base, 0));
++      layer = nir_iadd(b, layer, nir_channel(b, base, 1));
++
++#define TABLE_OFFSET(member) offsetof(struct kk_sparse_residency_table, member)
++      static_assert(TABLE_OFFSET(tile_height_px) == 4 &&
++                       TABLE_OFFSET(tail_level) == 8 &&
++                       TABLE_OFFSET(layer_pages) == 12 &&
++                       TABLE_OFFSET(last_page) == 16,
++                    "residency table header order");
++      nir_def *header = nir_load_global(b, 4, 32, table);
++      nir_def *tile_w = nir_channel(b, header, 0);
++      nir_def *tile_h = nir_channel(b, header, 1);
++      nir_def *tail_level = nir_channel(b, header, 2);
++      nir_def *layer_pages = nir_channel(b, header, 3);
++      nir_def *last_page =
++         load_residency_table(b, table, TABLE_OFFSET(last_page));
++
++      /* The tail is resident if its first page is */
++      nir_def *in_tail = nir_uge(b, level, tail_level);
++      level = nir_umin(b, level, tail_level);
++      nir_def *level_page =
++         load_residency_table_array(b, table, TABLE_OFFSET(level_page), level);
++      nir_def *tiles_x = load_residency_table_array(
++         b, table, TABLE_OFFSET(level_tiles_x),
++         nir_umin(b, level, nir_imm_int(b, KK_MAX_MIP_LEVELS - 1)));
++      nir_def *tile = nir_iadd(b, nir_imul(b, nir_udiv(b, y, tile_h), tiles_x),
++                               nir_udiv(b, x, tile_w));
++      tile = nir_bcsel(b, in_tail, nir_imm_int(b, 0), tile);
++
++      nir_def *page = nir_iadd(b, nir_imul(b, layer, layer_pages),
++                               nir_iadd(b, level_page, tile));
++      page = nir_umin(b, page, last_page);
++      nir_def *word = load_residency_table_array(
++         b, table, TABLE_OFFSET(resident), nir_ushr_imm(b, page, 5));
++      resident = nir_ubitfield_extract(b, word, nir_iand_imm(b, page, 31),
++                                       nir_imm_int(b, 1));
++#undef TABLE_OFFSET
++   }
++   nir_push_else(b, NULL);
++   nir_def *non_sparse = nir_imm_int(b, 1);
++   nir_pop_if(b, NULL);
++   nir_def_replace(&intr->def, nir_if_phi(b, resident, non_sparse));
++   return true;
++}
++
+ static bool
+ lower_image_intrin(nir_builder *b, nir_intrinsic_instr *intr,
+                    const struct lower_descriptors_ctx *ctx)
+@@ -803,6 +908,10 @@ kk_nir_lower_descriptors(nir_shader *nir,
+          ctx.set_layouts[s] = vk_to_kk_descriptor_set_layout(set_layouts[s]);
+    }
+ 
++   /* Residency lookups add control flow */
++   bool pass_lower_residency = nir_shader_intrinsics_pass(
++      nir, lower_image_residency, nir_metadata_none, &ctx);
++
+    /* First lower everything but complex SSBOs, then lower complex SSBOs.
+     *
+     * TODO: See if we can unify this, not sure if the fast path matters on
+@@ -814,7 +923,7 @@ kk_nir_lower_descriptors(nir_shader *nir,
+    bool pass_lower_ssbo = nir_shader_intrinsics_pass(
+       nir, lower_ssbo_descriptor, nir_metadata_control_flow, &ctx);
+ 
+-   return pass_lower_descriptors || pass_lower_ssbo;
++   return pass_lower_residency || pass_lower_descriptors || pass_lower_ssbo;
+ }
+ 
+ static bool
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index 38701b7..1d3b9d3 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -57,6 +57,17 @@ commit_callback(struct mtl_feedback_data *data)
+    check_device_lost((struct kk_device *)data->user_data, data);
+ }
+ 
++void
++kk_queue_end_commit_locked(struct kk_queue *queue)
++{
++   assert(queue->commits_in_flight > 0u);
++   if (--queue->commits_in_flight == 0u) {
++      kk_ResetCommandPool(kk_device_to_handle(kk_queue_device(queue)),
++                          kk_cmd_pool_to_handle(queue->cmd_pool), 0u);
++      cnd_broadcast(&queue->cond);
++   }
++}
++
+ static void
+ rerecord_commit_callback(struct mtl_feedback_data *data)
+ {
+@@ -72,12 +83,7 @@ rerecord_commit_callback(struct mtl_feedback_data *data)
+ 
+    kk_queue_release_cmd_buffer_locked(queue, commit->cmd);
+ 
+-   assert(queue->commits_in_flight > 0u);
+-   if (--queue->commits_in_flight == 0u) {
+-      kk_ResetCommandPool(kk_device_to_handle(dev),
+-                          kk_cmd_pool_to_handle(queue->cmd_pool), 0u);
+-      cnd_broadcast(&queue->cond);
+-   }
++   kk_queue_end_commit_locked(queue);
+ 
+    mtx_unlock(&queue->mutex);
+ 
+@@ -182,6 +188,13 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+    if (vk_queue_is_lost(&queue->vk))
+       return VK_ERROR_DEVICE_LOST;
+ 
++   /* Allocate what sparse binds need before the queue waits for anything, so
++    * a failure leaves no wait behind */
++   struct kk_sparse_barrier *sparse = NULL;
++   VkResult result = kk_queue_prepare_sparse(queue, submit, &sparse);
++   if (result != VK_SUCCESS)
++      return result;
++
+    for (struct vk_sync_wait *wait = submit->waits,
+                             *end = submit->waits + submit->wait_count;
+         wait != end; ++wait) {
+@@ -195,7 +208,7 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+     * Otherwise, users are playing with fire. */
+    kk_device_make_resources_resident(dev);
+ 
+-   kk_queue_bind_sparse(queue, submit);
++   kk_queue_bind_sparse(queue, submit, sparse);
+ 
+    for (uint32_t i = 0; i < submit->command_buffer_count; ++i) {
+       struct kk_cmd_buffer *cmd_buffer =
+@@ -209,7 +222,7 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+       /* Metal's command buffers are one time use, re-record multiple
+        * submissions. */
+       if (cmd_buffer->submitted) {
+-         VkResult result = rerecord_and_commit_cmd_buffer(queue, cmd_buffer);
++         result = rerecord_and_commit_cmd_buffer(queue, cmd_buffer);
+          if (result != VK_SUCCESS)
+             return result;
+       } else if (kk_cmd_buffer_has_work(cmd_buffer)) {
+diff --git a/src/kosmickrisp/vulkan/kk_queue.h b/src/kosmickrisp/vulkan/kk_queue.h
+index ebf54e0..56aa4ce 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.h
++++ b/src/kosmickrisp/vulkan/kk_queue.h
+@@ -46,6 +46,11 @@ kk_queue_device(struct kk_queue *queue)
+    return (struct kk_device *)queue->vk.base.device;
+ }
+ 
++/* Commits whose completion handler uses the device count in
++ * commits_in_flight, so the queue waits for them before it goes away. Call
++ * this with the queue mutex held from the handler. */
++void kk_queue_end_commit_locked(struct kk_queue *queue);
++
+ VkResult kk_queue_init(struct kk_device *dev, struct kk_queue *queue,
+                        const VkDeviceQueueCreateInfo *pCreateInfo,
+                        uint32_t index_in_family);
+diff --git a/src/kosmickrisp/vulkan/kk_sparse.c b/src/kosmickrisp/vulkan/kk_sparse.c
+index c4f0cd5..d2d04dd 100644
+--- a/src/kosmickrisp/vulkan/kk_sparse.c
++++ b/src/kosmickrisp/vulkan/kk_sparse.c
+@@ -5,6 +5,7 @@
+ 
+ #include "kk_sparse.h"
+ 
++#include "kk_bo.h"
+ #include "kk_buffer.h"
+ #include "kk_device.h"
+ #include "kk_device_memory.h"
+@@ -60,6 +61,85 @@ kk_image_plane_init_sparse(struct kk_device *dev, struct kk_image_plane *plane)
+    return VK_SUCCESS;
+ }
+ 
++VkResult
++kk_image_plane_init_residency_table(struct kk_device *dev,
++                                    struct kk_image_plane *plane)
++{
++   const struct kk_sparse_image_layout *sparse = &plane->sparse;
++   const uint64_t pages = sparse->layer_pages * plane->layout.layers;
++   const uint64_t size_B = sizeof(struct kk_sparse_residency_table) +
++                           DIV_ROUND_UP(pages, 32u) * sizeof(uint32_t);
++
++   VkResult result =
++      kk_alloc_bo(dev, &dev->vk.base, size_B, 16u, &plane->residency_table);
++   if (result != VK_SUCCESS)
++      return result;
++
++   /* kk_alloc_bo may round the size up, and uploads copy all of it */
++   struct kk_sparse_residency_table *table =
++      calloc(1, plane->residency_table->size_B);
++   if (!table) {
++      kk_destroy_bo(dev, plane->residency_table);
++      plane->residency_table = NULL;
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++   plane->residency_cpu = table;
++   table->tile_width_px = sparse->tile_px.x;
++   table->tile_height_px = sparse->tile_px.y;
++   table->tail_level = sparse->tail_level;
++   table->layer_pages = sparse->layer_pages;
++   table->last_page = pages - 1u;
++   for (uint32_t level = 0u; level <= sparse->tail_level; level++)
++      table->level_page[level] = sparse->level_page[level];
++   for (uint32_t level = 0u; level < sparse->tail_level; level++)
++      table->level_tiles_x[level] = sparse->level_tiles[level].x;
++   memcpy(plane->residency_table->cpu, table, size_B);
++
++   return VK_SUCCESS;
++}
++
++static void
++kk_sparse_set_resident(struct kk_image_plane *plane, uint64_t page,
++                       uint64_t count, bool resident)
++{
++   if (!plane->residency_table)
++      return;
++
++   struct kk_sparse_residency_table *table = plane->residency_cpu;
++   const uint64_t end = MIN2(page + count, (uint64_t)table->last_page + 1u);
++   for (; page < end; page++) {
++      const uint32_t bit = 1u << (page % 32u);
++      if (resident)
++         table->resident[page / 32u] |= bit;
++      else
++         table->resident[page / 32u] &= ~bit;
++   }
++}
++
++/* Image binds only cover levels before the mip tail */
++static void
++kk_sparse_set_region_resident(struct kk_image_plane *plane,
++                              const struct mtl_sparse_texture_mapping *m)
++{
++   const struct kk_sparse_image_layout *sparse = &plane->sparse;
++   if (!plane->residency_table || m->level >= sparse->tail_level)
++      return;
++
++   const struct mtl_size tiles = sparse->level_tiles[m->level];
++   const uint64_t x_end = MIN2(m->origin.x + m->size.x, tiles.x);
++   const uint64_t y_end = MIN2(m->origin.y + m->size.y, tiles.y);
++   const uint64_t z_end = MIN2(m->origin.z + m->size.z, tiles.z);
++   for (uint64_t z = m->origin.z; z < z_end; z++) {
++      for (uint64_t y = m->origin.y; y < y_end; y++) {
++         const uint64_t page = m->slice * sparse->layer_pages +
++                               sparse->level_page[m->level] +
++                               (z * tiles.y + y) * tiles.x + m->origin.x;
++         if (x_end > m->origin.x)
++            kk_sparse_set_resident(plane, page, x_end - m->origin.x, m->map);
++      }
++   }
++}
++
+ /* Vulkan standard sparse image block shapes in texel blocks, indexed by
+  * log2 of the texel block size in bytes */
+ static const struct mtl_size standard_2d[] = {
+@@ -255,11 +335,12 @@ kk_sparse_bind_image_opaque(struct kk_queue *queue,
+       const VkSparseMemoryBind *bind = &info->pBinds[i];
+       mtl_heap *heap = kk_sparse_heap(bind->memory);
+       const uint64_t page = bind->resourceOffset / KK_SPARSE_PAGE_B;
+-      kk_sparse_opaque_to_regions(
+-         &plane->sparse, page,
+-         page + DIV_ROUND_UP(bind->size, KK_SPARSE_PAGE_B),
+-         bind->memoryOffset / KK_SPARSE_PAGE_B, heap != NULL, mappings);
++      const uint64_t count = DIV_ROUND_UP(bind->size, KK_SPARSE_PAGE_B);
++      kk_sparse_opaque_to_regions(&plane->sparse, page, page + count,
++                                  bind->memoryOffset / KK_SPARSE_PAGE_B,
++                                  heap != NULL, mappings);
+       kk_sparse_update_texture(queue, plane->mtl_handle, heap, mappings);
++      kk_sparse_set_resident(plane, page, count, heap != NULL);
+       unmaps |= heap == NULL;
+    }
+ 
+@@ -292,48 +373,175 @@ kk_sparse_bind_image(struct kk_queue *queue,
+       };
+       util_dynarray_append(mappings, m);
+       kk_sparse_update_texture(queue, plane->mtl_handle, heap, mappings);
++      kk_sparse_set_region_resident(plane, &m);
+       unmaps |= heap == NULL;
+    }
+ 
+    return unmaps;
+ }
+ 
++struct kk_sparse_upload {
++   struct kk_image_plane *plane;
++   struct kk_bo *bo;
++};
++
+ struct kk_sparse_barrier {
++   struct kk_device *dev;
++   struct kk_queue *queue;
+    mtl_command_allocator *allocator;
+    mtl_command_buffer *cmd_buf;
++   mtl_compute_encoder *encoder;
++   /* Copies of the residency tables of the bound images, struct
++    * kk_sparse_upload */
++   struct util_dynarray uploads;
+ };
+ 
+ static void
+-kk_sparse_barrier_done(struct mtl_feedback_data *data)
++kk_sparse_barrier_destroy(struct kk_sparse_barrier *barrier)
+ {
+-   struct kk_sparse_barrier *barrier = data->user_data;
+-   mtl_release(barrier->cmd_buf);
+-   mtl_release(barrier->allocator);
++   util_dynarray_foreach(&barrier->uploads, struct kk_sparse_upload, upload)
++      kk_destroy_bo(barrier->dev, upload->bo);
++   util_dynarray_fini(&barrier->uploads);
++   if (barrier->cmd_buf)
++      mtl_release(barrier->cmd_buf);
++   if (barrier->allocator)
++      mtl_release(barrier->allocator);
+    free(barrier);
+ }
+ 
+-/* Metal applies mapping updates asynchronously. Work committed later, and
+- * the queue's later event signals, only observe them once a command buffer
+- * waited on the resource state stage. */
+ static void
+-kk_queue_sparse_barrier(struct kk_queue *queue)
++kk_sparse_barrier_done(struct mtl_feedback_data *data)
++{
++   struct kk_sparse_barrier *barrier = data->user_data;
++   struct kk_queue *queue = barrier->queue;
++   kk_sparse_barrier_destroy(barrier);
++
++   mtx_lock(&queue->mutex);
++   kk_queue_end_commit_locked(queue);
++   mtx_unlock(&queue->mutex);
++}
++
++/* Allocates the copy of the residency table of each plane of the image, so
++ * no allocation can fail once Metal got the mappings */
++static VkResult
++kk_sparse_alloc_uploads(struct kk_sparse_barrier *barrier,
++                        struct kk_image *image)
+ {
++   for (uint8_t p = 0; p < image->plane_count; p++) {
++      struct kk_image_plane *plane = &image->planes[p];
++      if (!plane->residency_table)
++         continue;
++
++      bool found = false;
++      util_dynarray_foreach(&barrier->uploads, struct kk_sparse_upload, upload)
++         found |= upload->plane == plane;
++      if (found)
++         continue;
++
++      struct kk_sparse_upload upload = {.plane = plane};
++      VkResult result =
++         kk_alloc_bo(barrier->dev, &barrier->dev->vk.base,
++                     plane->residency_table->size_B, 4u, &upload.bo);
++      if (result != VK_SUCCESS)
++         return result;
++      util_dynarray_append(&barrier->uploads, upload);
++   }
++   return VK_SUCCESS;
++}
++
++VkResult
++kk_queue_prepare_sparse(struct kk_queue *queue,
++                        const struct vk_queue_submit *submit,
++                        struct kk_sparse_barrier **barrier_out)
++{
++   *barrier_out = NULL;
++   if (!submit->buffer_bind_count && !submit->image_opaque_bind_count &&
++       !submit->image_bind_count)
++      return VK_SUCCESS;
++
+    struct kk_device *dev = kk_queue_device(queue);
+-   struct kk_sparse_barrier *barrier = malloc(sizeof(*barrier));
++   struct kk_sparse_barrier *barrier = calloc(1, sizeof(*barrier));
+    if (!barrier)
+-      return;
++      return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   barrier->dev = dev;
++   barrier->queue = queue;
++   barrier->uploads = (struct util_dynarray)UTIL_DYNARRAY_INIT;
++
++   VkResult result = VK_SUCCESS;
++   for (uint32_t i = 0; i < submit->image_opaque_bind_count; i++) {
++      VK_FROM_HANDLE(kk_image, image, submit->image_opaque_binds[i].image);
++      if (result == VK_SUCCESS)
++         result = kk_sparse_alloc_uploads(barrier, image);
++   }
++   for (uint32_t i = 0; i < submit->image_bind_count; i++) {
++      VK_FROM_HANDLE(kk_image, image, submit->image_binds[i].image);
++      if (result == VK_SUCCESS)
++         result = kk_sparse_alloc_uploads(barrier, image);
++   }
+ 
+    barrier->allocator = mtl_new_command_allocator(dev->mtl_handle);
+    barrier->cmd_buf = mtl_new_command_buffer(dev->mtl_handle);
+-   mtl_begin_command_buffer(barrier->cmd_buf, barrier->allocator);
+-   mtl_compute_encoder *encoder =
+-      mtl_new_compute_command_encoder(barrier->cmd_buf);
++   if (result == VK_SUCCESS && (!barrier->allocator || !barrier->cmd_buf))
++      result = vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   /* Commands run when committed, so they can be recorded before Metal gets
++    * the mappings */
++   if (result == VK_SUCCESS) {
++      mtl_begin_command_buffer(barrier->cmd_buf, barrier->allocator);
++      barrier->encoder = mtl_new_compute_command_encoder(barrier->cmd_buf);
++      if (!barrier->encoder) {
++         mtl_end_command_buffer(barrier->cmd_buf);
++         result = vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
++      }
++   }
++
++   if (result != VK_SUCCESS) {
++      kk_sparse_barrier_destroy(barrier);
++      return result;
++   }
++
++   *barrier_out = barrier;
++   return VK_SUCCESS;
++}
++
++/* Metal applies mapping updates asynchronously. Work committed later, and
++ * the queue's later event signals, only observe them once a command buffer
++ * waited on the resource state stage. The same command buffer copies the
++ * residency tables changed by the binds, so work still running before the
++ * binds does not see them. */
++static void
++kk_queue_sparse_barrier(struct kk_queue *queue,
++                        struct kk_sparse_barrier *barrier)
++{
++   struct kk_device *dev = kk_queue_device(queue);
++
++   mtl_compute_encoder *encoder = barrier->encoder;
++   barrier->encoder = NULL;
+    mtl_barrier_after_queue_stages(encoder, MTL_STAGE_RESOURCE_STATE,
+                                   MTL_STAGE_ALL);
++   util_dynarray_foreach(&barrier->uploads, struct kk_sparse_upload, upload) {
++      struct kk_image_plane *plane = upload->plane;
++      const uint64_t size_B = plane->residency_table->size_B;
++      memcpy(upload->bo->cpu, plane->residency_cpu, size_B);
++      mtl_copy_from_buffer_to_buffer(encoder, upload->bo->map, 0u,
++                                     plane->residency_table->map, 0u, size_B);
++   }
++   /* Later work, and the copies of later binds, see the tables */
++   if (barrier->uploads.size)
++      mtl_barrier_after_stages(encoder, MTL_STAGE_BLIT, MTL_STAGE_ALL);
+    mtl_end_encoding(encoder);
+    mtl_release(encoder);
+    mtl_end_command_buffer(barrier->cmd_buf);
+ 
++   /* The uploads must be resident */
++   if (barrier->uploads.size)
++      kk_device_make_resources_resident(dev);
++
++   mtx_lock(&queue->mutex);
++   queue->commits_in_flight++;
++   mtx_unlock(&queue->mutex);
++
+    mtl_commit_options *options = mtl_new_commit_options();
+    mtl_commit_options_add_feedback_handler(options, kk_sparse_barrier_done,
+                                            barrier);
+@@ -343,10 +551,10 @@ kk_queue_sparse_barrier(struct kk_queue *queue)
+ 
+ void
+ kk_queue_bind_sparse(struct kk_queue *queue,
+-                     const struct vk_queue_submit *submit)
++                     const struct vk_queue_submit *submit,
++                     struct kk_sparse_barrier *barrier)
+ {
+-   if (!submit->buffer_bind_count && !submit->image_opaque_bind_count &&
+-       !submit->image_bind_count)
++   if (!barrier)
+       return;
+ 
+    struct util_dynarray mappings = UTIL_DYNARRAY_INIT;
+@@ -372,5 +580,5 @@ kk_queue_bind_sparse(struct kk_queue *queue,
+          queue->sparse_flush.heap, &flush, 1u);
+    }
+ 
+-   kk_queue_sparse_barrier(queue);
++   kk_queue_sparse_barrier(queue, barrier);
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_sparse.h b/src/kosmickrisp/vulkan/kk_sparse.h
+index b4ef5b7..3c0255e 100644
+--- a/src/kosmickrisp/vulkan/kk_sparse.h
++++ b/src/kosmickrisp/vulkan/kk_sparse.h
+@@ -8,8 +8,38 @@
+ 
+ #include "kk_private.h"
+ 
++#include "kk_image_layout.h"
++
+ #include "kosmickrisp/bridge/mtl_types.h"
+ 
++/* Storage image residency queries read this table instead of using Metal
++ * sparse reads. Storage textures have shader write usage, which makes Metal
++ * report residency of wrong tiles, ignoring the base level of views, and once
++ * a shader contains any sparse operation, even one that never runs, its reads
++ * of small mip levels of such textures fault or return garbage. So sampled
++ * images of formats with atomics only get shader write usage with storage
++ * usage, and sampled residency of images with storage usage stays wrong.
++ * Sampled residency follows the filter of the sampler, so sparse gathers with
++ * a nearest sampler only check the texel nearest to the coordinates.
++ *
++ * Sparse binds update a CPU copy, and the queue copies it to the table after
++ * the waits of the bind, so work still running before the bind does not see
++ * it. One bit per page of the opaque address space of the image, see
++ * kk_sparse_image_layout, follows the header. */
++struct kk_sparse_residency_table {
++   uint32_t tile_width_px;
++   uint32_t tile_height_px;
++   uint32_t tail_level;
++   uint32_t layer_pages;
++   uint32_t last_page;
++   uint32_t pad[3];
++   /* First page of each level within a layer, up to tail_level included */
++   uint32_t level_page[KK_MAX_MIP_LEVELS + 1];
++   /* Tiles along X of each level before the tail */
++   uint32_t level_tiles_x[KK_MAX_MIP_LEVELS];
++   uint32_t resident[];
++};
++
+ struct kk_device;
+ struct kk_image_plane;
+ struct kk_queue;
+@@ -20,14 +50,27 @@ struct vk_queue_submit;
+ VkResult kk_image_plane_init_sparse(struct kk_device *dev,
+                                     struct kk_image_plane *plane);
+ 
++/* Allocates the residency table of a sparse residency image plane with
++ * storage usage, see kk_sparse_residency_table */
++VkResult kk_image_plane_init_residency_table(struct kk_device *dev,
++                                             struct kk_image_plane *plane);
++
+ VkSparseImageFormatProperties kk_sparse_image_format_properties(
+    VkFormat format, VkSampleCountFlagBits samples, struct mtl_size tile_px);
+ 
+ VkResult kk_queue_sparse_init(struct kk_queue *queue);
+ void kk_queue_sparse_finish(struct kk_queue *queue);
+ 
++struct kk_sparse_barrier;
++
++/* Allocates what the sparse binds of the submit need, NULL without binds */
++VkResult kk_queue_prepare_sparse(struct kk_queue *queue,
++                                 const struct vk_queue_submit *submit,
++                                 struct kk_sparse_barrier **barrier_out);
++
+ /* Applies the submit's sparse binds on the queue timeline, after its waits */
+ void kk_queue_bind_sparse(struct kk_queue *queue,
+-                          const struct vk_queue_submit *submit);
++                          const struct vk_queue_submit *submit,
++                          struct kk_sparse_barrier *barrier);
+ 
+ #endif /* KK_SPARSE_H */

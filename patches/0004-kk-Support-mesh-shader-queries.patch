@@ -1,0 +1,317 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: saltis <127887626+saltignefer@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 04:50:05 +0400
+Subject: [PATCH 04/23] kk: Support mesh shader queries
+
+Metal has no counters for object and mesh invocations, so task and mesh
+shaders count them with atomics: the first invocation of a workgroup
+adds the workgroup size, and the first mesh invocation adds the
+primitive count it sets. The per-draw data holds the address of the
+report of each active query, or 0. Metal lacks 64-bit atomic adds, so
+the counters add to the low half of the 64-bit report and carry into
+the high half.
+
+Query pools gain VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT and
+pipeline statistics pools for the task and mesh invocation counts,
+reported in the order of their bits. With multiview, the first query
+of the view range gets all counts.
+
+Generated-by: LLM
+(cherry picked from commit 2e1a6bfdac9209e876d9c0d2f1e1d5260b521489)
+---
+ src/kosmickrisp/vulkan/kk_cmd_buffer.h        |  6 ++
+ .../vulkan/kk_nir_lower_descriptors.c         | 68 ++++++++++++++++
+ src/kosmickrisp/vulkan/kk_physical_device.c   |  2 +-
+ src/kosmickrisp/vulkan/kk_query_pool.c        | 77 +++++++++++++++----
+ src/kosmickrisp/vulkan/kk_shader.c            |  3 +
+ src/kosmickrisp/vulkan/kk_shader.h            |  1 +
+ 6 files changed, 143 insertions(+), 14 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index a99fc8d..08f46ce 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -96,6 +96,12 @@ struct kk_per_draw_data {
+ 
+    /* View a mesh draw renders, see kk_draw_mesh */
+    uint32_t view_index;
++
++   /* Reports of the active task and mesh queries, 0 if none is active. See
++    * kk_nir_lower_mesh_queries. */
++   uint64_t task_invocations_query;
++   uint64_t mesh_invocations_query;
++   uint64_t mesh_primitives_query;
+ };
+ 
+ struct kk_attachment {
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+index b25f835..239435b 100644
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+@@ -874,6 +874,74 @@ kk_nir_lower_poly(struct nir_shader *nir)
+                                      &is_compute);
+ }
+ 
++/* Adds value to the 64-bit query report whose address the per-draw data holds
++ * at offset, if a query is active. Metal has no 64-bit atomic add, so carry
++ * into the high half. */
++static void
++add_query_counter(nir_builder *b, uint32_t offset, nir_def *value)
++{
++   nir_def *per_draw = nir_load_per_draw_ptr_kk(b, 1, 64);
++   nir_def *report = nir_load_global(
++      b, 1, 64, nir_iadd_imm(b, per_draw, offset), .align_mul = 8);
++   nir_push_if(b, nir_ine_imm(b, report, 0));
++   {
++      nir_def *old = nir_global_atomic(b, 32, report, value,
++                                       .atomic_op = nir_atomic_op_iadd);
++      nir_push_if(b, nir_ult(b, nir_iadd(b, old, value), old));
++      nir_global_atomic(b, 32, nir_iadd_imm(b, report, 4), nir_imm_int(b, 1),
++                        .atomic_op = nir_atomic_op_iadd);
++      nir_pop_if(b, NULL);
++   }
++   nir_pop_if(b, NULL);
++}
++
++/* Counts the invocations of the workgroup from its first invocation */
++static void
++count_invocations(nir_shader *nir, uint32_t offset)
++{
++   nir_builder b =
++      nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(nir)));
++   unsigned threads = nir->info.workgroup_size[0] *
++                      nir->info.workgroup_size[1] * nir->info.workgroup_size[2];
++
++   nir_push_if(&b, nir_ieq_imm(&b, nir_load_local_invocation_index(&b), 0));
++   add_query_counter(&b, offset, nir_imm_int(&b, threads));
++   nir_pop_if(&b, NULL);
++}
++
++static bool
++count_primitives(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_set_vertex_and_primitive_count)
++      return false;
++
++   /* The counts of the first invocation apply, see nir_to_msl */
++   b->cursor = nir_after_instr(&intr->instr);
++   nir_push_if(b, nir_ieq_imm(b, nir_load_local_invocation_index(b), 0));
++   add_query_counter(b, kk_per_draw_offset(mesh_primitives_query),
++                     intr->src[1].ssa);
++   nir_pop_if(b, NULL);
++   return true;
++}
++
++/* Task and mesh shaders count their invocations and the primitives they
++ * generate for the queries the command buffer has active, since Metal has no
++ * statistics counters for them. */
++bool
++kk_nir_lower_mesh_queries(nir_shader *nir)
++{
++   if (nir->info.stage == MESA_SHADER_TASK) {
++      count_invocations(nir, kk_per_draw_offset(task_invocations_query));
++   } else {
++      assert(nir->info.stage == MESA_SHADER_MESH);
++      nir_shader_intrinsics_pass(nir, count_primitives, nir_metadata_none,
++                                 NULL);
++      count_invocations(nir, kk_per_draw_offset(mesh_invocations_query));
++   }
++
++   return nir_progress(true, nir_shader_get_entrypoint(nir), nir_metadata_none);
++}
++
+ static bool
+ kk_barrier_is_device_global(mesa_scope scope, nir_variable_mode mode)
+ {
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index d6de23d..f9c7952 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -490,7 +490,7 @@ kk_get_device_features(
+       .taskShader = supported_extensions->EXT_mesh_shader,
+       .multiviewMeshShader = supported_extensions->EXT_mesh_shader,
+       .primitiveFragmentShadingRateMeshShader = false,
+-      .meshShaderQueries = false,
++      .meshShaderQueries = supported_extensions->EXT_mesh_shader,
+ 
+       /* VK_EXT_multi_draw */
+       .multiDraw = true,
+diff --git a/src/kosmickrisp/vulkan/kk_query_pool.c b/src/kosmickrisp/vulkan/kk_query_pool.c
+index 732e477..62def52 100644
+--- a/src/kosmickrisp/vulkan/kk_query_pool.c
++++ b/src/kosmickrisp/vulkan/kk_query_pool.c
+@@ -37,7 +37,10 @@ kk_reports_per_query(struct kk_query_pool *pool)
+    switch (pool->vk.query_type) {
+    case VK_QUERY_TYPE_OCCLUSION:
+    case VK_QUERY_TYPE_TIMESTAMP:
++   case VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT:
+       return 1;
++   case VK_QUERY_TYPE_PIPELINE_STATISTICS:
++      return util_bitcount(pool->vk.pipeline_statistics);
+    default:
+       UNREACHABLE("Unsupported query type");
+    }
+@@ -69,6 +72,16 @@ kk_pool_is_ts(struct kk_query_pool *pool)
+    return pool->vk.query_type == VK_QUERY_TYPE_TIMESTAMP;
+ }
+ 
++/* Index of the first report of a query. Occlusion queries live in the global
++ * visibility buffer. */
++static uint32_t
++kk_query_report_index(struct kk_query_pool *pool, uint32_t query)
++{
++   if (kk_pool_is_oq(pool))
++      return kk_pool_index_ptr(pool)[query];
++   return query * kk_reports_per_query(pool);
++}
++
+ static uint64_t
+ kk_query_report_addr(struct kk_device *dev, struct kk_query_pool *pool,
+                      uint32_t query)
+@@ -76,9 +89,8 @@ kk_query_report_addr(struct kk_device *dev, struct kk_query_pool *pool,
+    struct kk_bo *bo =
+       kk_pool_is_oq(pool) ? dev->occlusion_queries.bo : pool->bo;
+ 
+-   uint32_t index =
+-      kk_pool_is_ts(pool) ? query : kk_pool_index_ptr(pool)[query];
+-   return bo->gpu + pool->query_start + (index * sizeof(uint64_t));
++   return bo->gpu + pool->query_start +
++          (kk_query_report_index(pool, query) * sizeof(uint64_t));
+ }
+ 
+ static uint64_t
+@@ -96,10 +108,8 @@ kk_query_report_map(struct kk_device *dev, struct kk_query_pool *pool,
+       kk_pool_is_oq(pool) ? dev->occlusion_queries.bo : pool->bo;
+ 
+    uint64_t *queries = (uint64_t *)(bo->cpu + pool->query_start);
+-   uint32_t index =
+-      kk_pool_is_ts(pool) ? query : kk_pool_index_ptr(pool)[query];
+-
+-   return (struct kk_query_report *)&queries[index];
++   return (
++      struct kk_query_report *)&queries[kk_query_report_index(pool, query)];
+ }
+ 
+ static void
+@@ -151,10 +161,10 @@ kk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
+     * availability array. */
+    uint32_t availability_size = 0;
+    uint32_t index_size = 0;
+-   if (!kk_pool_is_ts(pool)) {
++   if (!kk_pool_is_ts(pool))
+       availability_size = pool->vk.query_count * sizeof(uint32_t);
++   if (kk_pool_is_oq(pool))
+       index_size = sizeof(uint16_t) * pool->vk.query_count;
+-   }
+ 
+    pool->index_start = align(availability_size, sizeof(struct kk_query_report));
+    uint32_t bo_size =
+@@ -268,7 +278,7 @@ emit_zero_queries(struct kk_cmd_buffer *cmd, struct kk_query_pool *pool,
+    struct libkk_reset_query_args info = {
+       .availability = kk_pool_is_ts(pool) ? 0u : pool->bo->gpu,
+       .results = results_bo->gpu + pool->query_start,
+-      .oq_index = kk_pool_is_ts(pool) ? 0u : pool->bo->gpu + pool->index_start,
++      .oq_index = kk_pool_is_oq(pool) ? pool->bo->gpu + pool->index_start : 0u,
+ 
+       .first_query = first_index,
+       .reports_per_query = kk_reports_per_query(pool),
+@@ -490,12 +500,48 @@ kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
+    }
+ }
+ 
++/* Points the task and mesh shaders at the reports of a query, or detaches
++ * them. With multiview, the first of the view queries gets all counts. */
++static void
++kk_set_mesh_query(struct kk_cmd_buffer *cmd, struct kk_query_pool *pool,
++                  uint32_t query, bool active)
++{
++   struct kk_per_draw_data *per_draw = &cmd->state.gfx.per_draw_data;
++   uint64_t report =
++      active ? kk_query_report_addr(kk_cmd_buffer_device(cmd), pool, query)
++             : 0u;
++
++   if (pool->vk.query_type == VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT) {
++      per_draw->mesh_primitives_query = report;
++      return;
++   }
++
++   /* Statistics are reported in the order of their bits */
++   u_foreach_bit(stat, pool->vk.pipeline_statistics) {
++      VkQueryPipelineStatisticFlagBits bit = BITFIELD_BIT(stat);
++      if (bit == VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT)
++         per_draw->task_invocations_query = report;
++      else if (bit ==
++               VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT)
++         per_draw->mesh_invocations_query = report;
++
++      if (report)
++         report += sizeof(uint64_t);
++   }
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ kk_CmdBeginQuery(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
+                  uint32_t query, VkQueryControlFlags flags)
+ {
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(kk_query_pool, pool, queryPool);
++
++   if (!kk_pool_is_oq(pool)) {
++      kk_set_mesh_query(cmd, pool, query, true);
++      return;
++   }
++
+    cmd->state.gfx.occlusion.mode = flags & VK_QUERY_CONTROL_PRECISE_BIT
+                                       ? MTL_VISIBILITY_RESULT_MODE_COUNTING
+                                       : MTL_VISIBILITY_RESULT_MODE_BOOLEAN;
+@@ -510,8 +556,13 @@ kk_CmdEndQuery(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
+ {
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(kk_query_pool, pool, queryPool);
+-   cmd->state.gfx.occlusion.mode = MTL_VISIBILITY_RESULT_MODE_DISABLED;
+-   cmd->state.gfx.dirty |= KK_DIRTY_OCCLUSION;
++
++   if (kk_pool_is_oq(pool)) {
++      cmd->state.gfx.occlusion.mode = MTL_VISIBILITY_RESULT_MODE_DISABLED;
++      cmd->state.gfx.dirty |= KK_DIRTY_OCCLUSION;
++   } else {
++      kk_set_mesh_query(cmd, pool, query, false);
++   }
+ 
+    /* Make the query available. The Vulkan spec states:
+     * If queries are used while executing a render pass instance that has
+@@ -665,7 +716,7 @@ kk_CmdCopyQueryPoolResultsToMemoryKHR(
+    struct libkk_copy_queries_args args = {
+       .availability = kk_pool_is_ts(pool) ? 0u : pool->bo->gpu,
+       .results = results_bo->gpu + pool->query_start,
+-      .oq_index = kk_pool_is_ts(pool) ? 0u : pool->bo->gpu + pool->index_start,
++      .oq_index = kk_pool_is_oq(pool) ? pool->bo->gpu + pool->index_start : 0u,
+       .dst_addr = pDstRange->address,
+       .dst_stride = pDstRange->stride,
+       .first_query = firstQuery,
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index e1984fe..df74365 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -797,6 +797,9 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
+        * must see */
+       NIR_PASS(_, nir, kk_nir_lower_mesh_multiview, state->mv->view_mask);
+       NIR_PASS(_, nir, kk_nir_lower_poly);
++      NIR_PASS(_, nir, kk_nir_lower_mesh_queries);
++   } else if (nir->info.stage == MESA_SHADER_TASK) {
++      NIR_PASS(_, nir, kk_nir_lower_mesh_queries);
+    } else if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+       NIR_PASS(_, nir, kk_nir_lower_fs_multiview, state->mv->view_mask);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+index 010e831..23849bd 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -191,6 +191,7 @@ kk_nir_lower_descriptors(nir_shader *nir,
+ bool kk_nir_add_device_barrier_workaround(nir_shader *nir);
+ 
+ bool kk_nir_lower_poly(struct nir_shader *nir);
++bool kk_nir_lower_mesh_queries(nir_shader *nir);
+ bool kk_nir_lower_null_images(nir_shader *nir);
+ 
+ bool kk_nir_lower_textures(nir_shader *nir);

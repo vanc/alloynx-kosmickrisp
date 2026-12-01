@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vanc <588742+vanc@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 02:41:24 +0000
+Subject: [PATCH 23/23] kk: Flush sparse aliases across intra-encoder barriers
+
+Use alias visibility on devices with sparseResidencyAliased enabled.
+A shader write through one mapping must reach a copy through another
+mapping even when both commands use the same Metal compute encoder.
+---
+ src/kosmickrisp/vulkan/kk_cmd_buffer.c | 11 +++++++----
+ 1 file changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 5a87c76..d616ca8 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -499,12 +499,15 @@ kk_cmd_barrier(struct kk_cmd_buffer *cmd, enum mtl_stages after_stages,
+                                   MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+ 
+          if (before_stages & MTL_STAGES_ALL_COMPUTE_ENCODER) {
+-            /* Make work from this encoder available for future commands in this
+-             * encoder. */
++            /* Two placement-sparse resources can refer to the same physical
++             * pages through different virtual addresses. */
++            enum mtl_visibility_options visibility =
++               dev->vk.enabled_features.sparseResidencyAliased
++                  ? MTL_VISIBILITY_OPTION_RESOURCE_ALIAS
++                  : MTL_VISIBILITY_OPTION_DEVICE;
+             mtl_barrier_after_encoder_stages(
+                cmd->metal.compute, after_stages & used_stages,
+-               before_stages & MTL_STAGES_ALL_COMPUTE_ENCODER,
+-               MTL_VISIBILITY_OPTION_DEVICE);
++               before_stages & MTL_STAGES_ALL_COMPUTE_ENCODER, visibility);
+          }
+       }
+    } else {

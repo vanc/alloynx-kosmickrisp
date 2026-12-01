@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vanc <588742+vanc@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 02:39:49 +0000
+Subject: [PATCH 22/23] kk: Gate placement sparse on the runtime capability
+
+Use the Metal API availability and the device capability independent
+of the indirect mesh family check. Carry alias visibility across
+the upstream barrier calls that publish mapping and residency data.
+---
+ src/kosmickrisp/vulkan/kk_physical_device.c | 4 +++-
+ src/kosmickrisp/vulkan/kk_sparse.c          | 6 ++++--
+ 2 files changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 0e96771..0c59d9c 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -1142,8 +1142,10 @@ get_metal_limits(struct kk_physical_device *pdev)
+       mtl_device_supports_32_bit_float_filtering(pdev->mtl_dev_handle);
+    pdev->info.gpu_apple_family =
+       mtl_device_get_gpu_apple_family(pdev->mtl_dev_handle);
++   /* Placement sparse is supported on Apple7 Macs with the runtime
++    * capability. The bridge also checks the API availability at macOS 26.4. */
+    pdev->info.supports_sparse =
+-      KK_EXPERIMENTAL(SPARSE) && pdev->info.gpu_apple_family >= 9 &&
++      KK_EXPERIMENTAL(SPARSE) &&
+       mtl_device_supports_placement_sparse(pdev->mtl_dev_handle);
+ 
+    /* Determine the supported MSL version based on the OS. The version used to
+diff --git a/src/kosmickrisp/vulkan/kk_sparse.c b/src/kosmickrisp/vulkan/kk_sparse.c
+index 43b9fd0..055fac8 100644
+--- a/src/kosmickrisp/vulkan/kk_sparse.c
++++ b/src/kosmickrisp/vulkan/kk_sparse.c
+@@ -520,7 +520,8 @@ kk_queue_sparse_barrier(struct kk_queue *queue,
+    mtl_compute_encoder *encoder = barrier->encoder;
+    barrier->encoder = NULL;
+    mtl_barrier_after_queue_stages(encoder, MTL_STAGE_RESOURCE_STATE,
+-                                  MTL_STAGE_ALL);
++                                  MTL_STAGE_ALL,
++                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+    util_dynarray_foreach(&barrier->uploads, struct kk_sparse_upload, upload) {
+       struct kk_image_plane *plane = upload->plane;
+       const uint64_t size_B = plane->residency_table->size_B;
+@@ -530,7 +531,8 @@ kk_queue_sparse_barrier(struct kk_queue *queue,
+    }
+    /* Later work, and the copies of later binds, see the tables */
+    if (barrier->uploads.size)
+-      mtl_barrier_after_stages(encoder, MTL_STAGE_BLIT, MTL_STAGE_ALL);
++      mtl_barrier_after_stages(encoder, MTL_STAGE_BLIT, MTL_STAGE_ALL,
++                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+    mtl_end_encoding(encoder);
+    mtl_release(encoder);
+    mtl_end_command_buffer(barrier->cmd_buf);

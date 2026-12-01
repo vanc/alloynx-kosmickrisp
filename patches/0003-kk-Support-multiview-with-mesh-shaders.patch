@@ -1,0 +1,357 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: saltis <127887626+saltignefer@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 04:47:46 +0400
+Subject: [PATCH 03/23] kk: Support multiview with mesh shaders
+
+Metal's vertex amplification runs mesh threadgroups once per view, but
+fragments of every view past the first read garbage from per-primitive
+user outputs, while per-vertex outputs and the viewport index come
+through. Measured on M3 Max with macOS 27.3.
+
+Mesh pipelines thus draw once per view of the render pass with vertex
+amplification set to a single view. The view index comes from the
+per-draw data, and the mesh shader writes it as the layer of every
+primitive it may output. Fragment shaders keep reading their view index
+from the layer. Task shaders run once per view as a result, which the
+spec allows.
+
+Render pass clears still go through vertex amplification, so the view
+count is bounded by what the device amplifies.
+
+Generated-by: LLM
+(cherry picked from commit 045d3c85e6bae5e21679374b542570e614bcc9d9)
+---
+ src/kosmickrisp/bridge/mtl_device.h           |  1 +
+ src/kosmickrisp/bridge/mtl_device.m           | 12 +++++
+ src/kosmickrisp/bridge/stubs/mtl_device.c     |  6 +++
+ src/kosmickrisp/vulkan/kk_cmd_buffer.c        | 26 ++++++----
+ src/kosmickrisp/vulkan/kk_cmd_buffer.h        |  4 ++
+ src/kosmickrisp/vulkan/kk_cmd_draw.c          | 47 ++++++++++-------
+ .../vulkan/kk_nir_lower_descriptors.c         |  2 +
+ .../vulkan/kk_nir_lower_multiview.c           | 50 +++++++++++++++++++
+ src/kosmickrisp/vulkan/kk_physical_device.c   |  9 ++--
+ src/kosmickrisp/vulkan/kk_shader.c            |  5 ++
+ src/kosmickrisp/vulkan/kk_shader.h            |  1 +
+ 11 files changed, 134 insertions(+), 29 deletions(-)
+
+diff --git a/src/kosmickrisp/bridge/mtl_device.h b/src/kosmickrisp/bridge/mtl_device.h
+index 8107908..b67f23a 100644
+--- a/src/kosmickrisp/bridge/mtl_device.h
++++ b/src/kosmickrisp/bridge/mtl_device.h
+@@ -30,6 +30,7 @@ void mtl_device_get_architecture_name(mtl_device *dev, char buffer[256]);
+ uint32_t mtl_device_get_gpu_apple_family(mtl_device *dev);
+ uint64_t mtl_device_get_registry_id(mtl_device *dev);
+ bool mtl_device_supports_sample_count(mtl_device *dev, uint32_t sample_count);
++uint32_t mtl_device_max_vertex_amplification_count(mtl_device *dev);
+ struct mtl_size mtl_device_max_threads_per_threadgroup(mtl_device *dev);
+ uint32_t mtl_device_max_threadgroup_memory_length(mtl_device *dev);
+ uint64_t mtl_device_max_buffer_length(mtl_device *dev);
+diff --git a/src/kosmickrisp/bridge/mtl_device.m b/src/kosmickrisp/bridge/mtl_device.m
+index b02191c..adff518 100644
+--- a/src/kosmickrisp/bridge/mtl_device.m
++++ b/src/kosmickrisp/bridge/mtl_device.m
+@@ -123,6 +123,18 @@ mtl_device_supports_sample_count(mtl_device *dev, uint32_t sample_count)
+    }
+ }
+ 
++uint32_t
++mtl_device_max_vertex_amplification_count(mtl_device *dev)
++{
++   @autoreleasepool {
++      id<MTLDevice> device = (id<MTLDevice>)dev;
++      uint32_t count = 1u;
++      while ([device supportsVertexAmplificationCount:count + 1u])
++         count++;
++      return count;
++   }
++}
++
+ struct mtl_size
+ mtl_device_max_threads_per_threadgroup(mtl_device *dev)
+ {
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_device.c b/src/kosmickrisp/bridge/stubs/mtl_device.c
+index c0c4152..251f657 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_device.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_device.c
+@@ -53,6 +53,12 @@ mtl_device_supports_sample_count(mtl_device *dev, uint32_t sample_count)
+    return false;
+ }
+ 
++uint32_t
++mtl_device_max_vertex_amplification_count(mtl_device *dev)
++{
++   return 1u;
++}
++
+ struct mtl_size
+ mtl_device_max_threads_per_threadgroup(mtl_device *dev)
+ {
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 62c1329..cd5a7ea 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -319,11 +319,26 @@ kk_cmd_flush_pending_barriers(struct kk_cmd_buffer *cmd,
+    cmd->barrier.pending.after = 0u;
+ }
+ 
++/* Vertex pipelines render one amplified copy per view of the render pass, the
++ * other pipelines draw once per view themselves. */
++void
++kk_cmd_set_view_amplification(struct kk_cmd_buffer *cmd, bool per_view)
++{
++   uint32_t view_mask = per_view ? cmd->state.gfx.render.view_mask : 0u;
++   uint32_t layer_ids[KK_MAX_MULTIVIEW_VIEW_COUNT] = {};
++   uint32_t count = 0u;
++   u_foreach_bit(id, view_mask)
++      layer_ids[count++] = id;
++   if (view_mask == 0u) {
++      layer_ids[count++] = 0;
++   }
++   mtl_set_vertex_amplification_count(cmd->metal.render, layer_ids, count);
++}
++
+ void
+ cs_start_render(struct kk_cmd_buffer *cmd)
+ {
+    struct kk_graphics_state *state = &cmd->state.gfx;
+-   uint32_t view_mask = state->render.view_mask;
+    assert(state->render_pass_descriptor);
+ 
+    /* Ensure no other active encoder, aka compute */
+@@ -340,14 +355,7 @@ cs_start_render(struct kk_cmd_buffer *cmd)
+    state->render.ds_write_available = false;
+    state->render.storage_write_available = false;
+ 
+-   uint32_t layer_ids[KK_MAX_MULTIVIEW_VIEW_COUNT] = {};
+-   uint32_t count = 0u;
+-   u_foreach_bit(id, view_mask)
+-      layer_ids[count++] = id;
+-   if (view_mask == 0u) {
+-      layer_ids[count++] = 0;
+-   }
+-   mtl_set_vertex_amplification_count(cmd->metal.render, layer_ids, count);
++   kk_cmd_set_view_amplification(cmd, true);
+ 
+    /* Argument table won't ever change */
+    mtl_render_set_argument_table(
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index 6a00941..a99fc8d 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -93,6 +93,9 @@ struct kk_per_draw_data {
+ 
+    /* Whether the last vertex of a primitive is its provoking vertex */
+    uint32_t provoking_last;
++
++   /* View a mesh draw renders, see kk_draw_mesh */
++   uint32_t view_index;
+ };
+ 
+ struct kk_attachment {
+@@ -322,6 +325,7 @@ kk_get_descriptors_state(struct kk_cmd_buffer *cmd,
+ };
+ 
+ void cs_start_render(struct kk_cmd_buffer *cmd);
++void kk_cmd_set_view_amplification(struct kk_cmd_buffer *cmd, bool per_view);
+ mtl_render_encoder *cs_get_render(struct kk_cmd_buffer *cmd);
+ mtl_compute_encoder *cs_get_compute(struct kk_cmd_buffer *cmd);
+ void cs_end(struct kk_cmd_buffer *cmd);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index b6e3ff9..79e65d8 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -2943,28 +2943,41 @@ kk_draw_mesh(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+       task_threads = (struct mtl_size){1u, 1u, 1u};
+    struct mtl_size mesh_threads = info->mesh.mesh_local_size;
+ 
++   /* Vertex amplification garbles per-primitive outputs, so draw every view
++    * of the render pass on its own. */
++   uint32_t view_mask = cmd->state.gfx.render.view_mask;
++   if (view_mask)
++      kk_cmd_set_view_amplification(cmd, false);
++
+    mtl_render_encoder *enc = cs_get_render(cmd);
+    for (uint32_t i = 0; i < data->draw_count; i++) {
+-      if (upload_mask) {
+-         struct kk_draw_data draw_data = {};
+-         kk_upload_per_draw_data(cmd, upload_mask, i, &draw_data, false);
+-      }
++      u_foreach_bit(view, view_mask ? view_mask : 1u) {
++         if (upload_mask) {
++            struct kk_draw_data draw_data = {};
++            per_draw->view_index = view;
++            kk_upload_per_draw_data(cmd, upload_mask, i, &draw_data, false);
++         }
+ 
+-      if (data->indirect) {
+-         uint64_t addr = data->indirect_command.addr +
+-                         (uint64_t)i * data->indirect_command.stride;
+-         mtl_draw_mesh_threadgroups_indirect(enc, addr, task_threads,
+-                                             mesh_threads);
+-      } else {
+-         const VkDrawMeshTasksIndirectCommandEXT *draw = &data->mesh_draws[i];
+-         struct mtl_size grid = {
+-            .x = draw->groupCountX,
+-            .y = draw->groupCountY,
+-            .z = draw->groupCountZ,
+-         };
+-         mtl_draw_mesh_threadgroups(enc, grid, task_threads, mesh_threads);
++         if (data->indirect) {
++            uint64_t addr = data->indirect_command.addr +
++                            (uint64_t)i * data->indirect_command.stride;
++            mtl_draw_mesh_threadgroups_indirect(enc, addr, task_threads,
++                                                mesh_threads);
++         } else {
++            const VkDrawMeshTasksIndirectCommandEXT *draw =
++               &data->mesh_draws[i];
++            struct mtl_size grid = {
++               .x = draw->groupCountX,
++               .y = draw->groupCountY,
++               .z = draw->groupCountZ,
++            };
++            mtl_draw_mesh_threadgroups(enc, grid, task_threads, mesh_threads);
++         }
+       }
+    }
++
++   if (view_mask)
++      kk_cmd_set_view_amplification(cmd, true);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+index 3b54ffd..b25f835 100644
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+@@ -825,6 +825,8 @@ lower_poly(struct nir_builder *b, nir_intrinsic_instr *intrin, void *data)
+       return lower_sysval_to_per_draw(b, intrin, geometry_params);
+    case nir_intrinsic_load_provoking_last:
+       return lower_sysval_to_per_draw(b, intrin, provoking_last);
++   case nir_intrinsic_load_view_index:
++      return lower_sysval_to_per_draw(b, intrin, view_index);
+    case nir_intrinsic_load_index_size_poly:
+       return lower_sysval_to_per_draw(b, intrin, index_size);
+    case nir_intrinsic_load_first_vertex:
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_multiview.c b/src/kosmickrisp/vulkan/kk_nir_lower_multiview.c
+index 4b36e09..cd6b386 100644
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_multiview.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_multiview.c
+@@ -105,6 +105,56 @@ kk_nir_lower_vs_multiview(nir_shader *nir, uint32_t view_mask)
+    return progress;
+ }
+ 
++/* Metal's vertex amplification garbles per-primitive user outputs of mesh
++ * shaders past the first view, so mesh pipelines draw once per view with the
++ * view index in the per-draw data. Primitives go to the layer of their view,
++ * which is also where the fragment shader reads its view index from. Every
++ * primitive the shader may output gets one, distributed among the
++ * invocations of the workgroup. */
++bool
++kk_nir_lower_mesh_multiview(nir_shader *nir, uint32_t view_mask)
++{
++   assert(nir->info.stage == MESA_SHADER_MESH);
++
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   if (view_mask == 0u) {
++      nir_builder b = nir_builder_at(nir_before_impl(impl));
++      return nir_shader_intrinsics_pass(nir, replace_view_id_with_value,
++                                        nir_metadata_control_flow,
++                                        nir_imm_int(&b, 0u));
++   }
++
++   unsigned max_primitives = MAX2(nir->info.mesh.max_primitives_out, 1u);
++   unsigned threads = nir->info.workgroup_size[0] *
++                      nir->info.workgroup_size[1] * nir->info.workgroup_size[2];
++
++   nir_variable *layer = nir_variable_create(
++      nir, nir_var_shader_out,
++      glsl_array_type(glsl_uint_type(), max_primitives, 0), "kk_view_layer");
++   layer->data.location = VARYING_SLOT_LAYER;
++   layer->data.per_primitive = true;
++
++   nir_builder b = nir_builder_at(nir_after_impl(impl));
++   nir_deref_instr *layer_deref = nir_build_deref_var(&b, layer);
++   nir_def *view_index = nir_load_view_index(&b);
++   nir_variable *index =
++      nir_local_variable_create(impl, glsl_uint_type(), "kk_view_primitive");
++   nir_store_var(&b, index, nir_load_local_invocation_index(&b), 0x1);
++   nir_loop *loop = nir_push_loop(&b);
++   {
++      nir_def *i = nir_load_var(&b, index);
++      nir_break_if(&b, nir_uge_imm(&b, i, max_primitives));
++      nir_store_deref(&b, nir_build_deref_array(&b, layer_deref, i), view_index,
++                      0x1);
++      nir_store_var(&b, index, nir_iadd_imm(&b, i, threads), 0x1);
++   }
++   nir_pop_loop(&b, loop);
++
++   nir->info.outputs_written |= VARYING_BIT_LAYER;
++   nir->info.per_primitive_outputs |= VARYING_BIT_LAYER;
++   return nir_progress(true, impl, nir_metadata_none);
++}
++
+ bool
+ kk_nir_lower_fs_multiview(nir_shader *nir, uint32_t view_mask)
+ {
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index fdb9c13..d6de23d 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -488,7 +488,7 @@ kk_get_device_features(
+       /* VK_EXT_mesh_shader */
+       .meshShader = supported_extensions->EXT_mesh_shader,
+       .taskShader = supported_extensions->EXT_mesh_shader,
+-      .multiviewMeshShader = false,
++      .multiviewMeshShader = supported_extensions->EXT_mesh_shader,
+       .primitiveFragmentShadingRateMeshShader = false,
+       .meshShaderQueries = false,
+ 
+@@ -861,7 +861,9 @@ kk_get_device_properties(
+        * memory. Metal drops draws, and mesh grids launched by object
+        * functions, of 2^20 threadgroups or more. Some of these values are
+        * below the Vulkan minimums, which is why mesh shaders are
+-       * experimental. */
++       * experimental. Multiview draws once per view, see kk_draw_mesh, but
++       * render pass clears go through vertex amplification, which bounds the
++       * view count. */
+       .maxTaskWorkGroupTotalCount = (1u << 20) - 1u,
+       .maxTaskWorkGroupCount = {65535, 65535, 65535},
+       .maxTaskWorkGroupInvocations = 128,
+@@ -881,7 +883,8 @@ kk_get_device_properties(
+       .maxMeshOutputVertices = 256,
+       .maxMeshOutputPrimitives = 256,
+       .maxMeshOutputLayers = 8,
+-      .maxMeshMultiviewViewCount = 1,
++      .maxMeshMultiviewViewCount =
++         mtl_device_max_vertex_amplification_count(pdev->mtl_dev_handle),
+       .meshOutputPerVertexGranularity = 1,
+       .meshOutputPerPrimitiveGranularity = 1,
+       .maxPreferredTaskWorkGroupInvocations = 32,
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index a4b1f6e..e1984fe 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -792,6 +792,11 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
+       NIR_PASS(_, nir, nir_lower_vars_to_scratch, 0,
+                glsl_get_natural_size_align_bytes,
+                glsl_get_natural_size_align_bytes);
++   } else if (nir->info.stage == MESA_SHADER_MESH) {
++      /* The view index comes from the per-draw data, which the shader info
++       * must see */
++      NIR_PASS(_, nir, kk_nir_lower_mesh_multiview, state->mv->view_mask);
++      NIR_PASS(_, nir, kk_nir_lower_poly);
+    } else if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+       NIR_PASS(_, nir, kk_nir_lower_fs_multiview, state->mv->view_mask);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+index 2504663..010e831 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -196,6 +196,7 @@ bool kk_nir_lower_null_images(nir_shader *nir);
+ bool kk_nir_lower_textures(nir_shader *nir);
+ 
+ bool kk_nir_lower_vs_multiview(nir_shader *nir, uint32_t view_mask);
++bool kk_nir_lower_mesh_multiview(nir_shader *nir, uint32_t view_mask);
+ bool kk_nir_lower_fs_multiview(nir_shader *nir, uint32_t view_mask);
+ 
+ /* Indicates that the sampler should be overridden to clamp to 0 instead of 1 */

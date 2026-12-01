@@ -1,0 +1,183 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: saltis <127887626+saltignefer@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 09:39:39 +0400
+Subject: [PATCH 07/23] kk: Keep packed 16-bit mesh outputs
+
+nir_opt_varyings may pack two 16-bit varyings into the halves of one
+component. The fragment shader then merges the loads of both halves into
+one 32-bit load, but mesh output stores are scattered over the shader and
+stay split in halves.
+
+Running nir_opt_varyings a second time then finds no load of the high
+half and drops its store, so skip the second run when a mesh shader is
+present. Mesh shaders also write and read such halves as raw bits of a
+32-bit member now, the way the fragment shader reads them.
+
+Fixes dEQP-VK.mesh_shader.ext.in_out.all_types.permutation_22.mesh_only.
+
+Generated-by: LLM
+(cherry picked from commit e60cd01138a98285518998165fd96eecae9a76a0)
+---
+ src/kosmickrisp/compiler/msl_iomap.c   | 25 ++++++++++---
+ src/kosmickrisp/compiler/msl_private.h |  2 ++
+ src/kosmickrisp/compiler/nir_to_msl.c  | 49 ++++++++++++++++++++++++++
+ src/kosmickrisp/vulkan/kk_shader.c     | 16 +++++++--
+ 4 files changed, 85 insertions(+), 7 deletions(-)
+
+diff --git a/src/kosmickrisp/compiler/msl_iomap.c b/src/kosmickrisp/compiler/msl_iomap.c
+index 5a1a278..98b4ef9 100644
+--- a/src/kosmickrisp/compiler/msl_iomap.c
++++ b/src/kosmickrisp/compiler/msl_iomap.c
+@@ -565,10 +565,20 @@ msl_nir_gather_io_info(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
+ {
+    struct gather_ctx *ctx = (struct gather_ctx *)data;
+ 
+-   /* Slots of the IO structs hold whole components */
+-   assert(!(nir_intrinsic_has_io_semantics(intrin) &&
+-            nir_intrinsic_io_semantics(intrin).high_16bits) &&
+-          "16-bit halves of a component are not supported");
++   /* nir_opt_varyings may pack two 16-bit varyings into one component. The
++    * consumer then reads the whole component, but mesh output stores are
++    * scattered and stay split in halves. Mesh shaders write those halves into
++    * a 32-bit member, other stages only see whole components. */
++   if (nir_intrinsic_has_io_semantics(intrin) &&
++       nir_intrinsic_io_semantics(intrin).high_16bits) {
++      assert(b->shader->info.stage == MESA_SHADER_MESH &&
++             "16-bit halves of a component are not supported");
++      struct nir_io_semantics io = nir_intrinsic_io_semantics(intrin);
++      unsigned location =
++         nir_src_as_uint(*nir_get_io_offset_src(intrin)) + io.location;
++      ctx->output[location].packed16_mask |=
++         BITFIELD_BIT(nir_intrinsic_component(intrin));
++   }
+ 
+    switch (intrin->intrinsic) {
+    case nir_intrinsic_load_interpolated_input: {
+@@ -689,6 +699,13 @@ msl_gather_io_info(struct nir_to_msl_ctx *ctx,
+    };
+    nir_shader_intrinsics_pass(ctx->shader, msl_nir_gather_io_info,
+                               nir_metadata_all, &gather_ctx);
++
++   /* Packed 16-bit halves are raw bits in a 32-bit member, like the consumer
++    * reads them */
++   for (unsigned i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
++      if (info_array_output[i].packed16_mask)
++         info_array_output[i].type = nir_type_uint32;
++   }
+ }
+ 
+ /* Generate all the struct definitions needed for shader I/O */
+diff --git a/src/kosmickrisp/compiler/msl_private.h b/src/kosmickrisp/compiler/msl_private.h
+index 8c101ef..a04cda3 100644
+--- a/src/kosmickrisp/compiler/msl_private.h
++++ b/src/kosmickrisp/compiler/msl_private.h
+@@ -16,6 +16,8 @@ struct io_slot_info {
+    bool centroid;
+    bool sample;
+    bool uses_interpolant;
++   /* Components holding two 16-bit values, see mesh_packed16_access */
++   uint8_t packed16_mask;
+ };
+ 
+ struct nir_to_msl_ctx {
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+index 8678a0f..d79f24e 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -1196,6 +1196,20 @@ mesh_distance_ref(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr,
+    return true;
+ }
+ 
++/* A 16-bit access to a component holding two packed 16-bit values. Accesses
++ * the raw bits of its half of the 32-bit member. */
++static bool
++mesh_packed16_access(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr,
++                     uint32_t location)
++{
++   unsigned bit_size = nir_intrinsic_infos[instr->intrinsic].has_dest
++                          ? instr->def.bit_size
++                          : instr->src[0].ssa->bit_size;
++   return bit_size == 16 && (ctx->outputs_info[location].packed16_mask &
++                             BITFIELD_RANGE(nir_intrinsic_component(instr),
++                                            instr->num_components));
++}
++
+ static void
+ mesh_store_output_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+ {
+@@ -1228,6 +1242,26 @@ mesh_store_output_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+       return;
+    }
+ 
++   if (mesh_packed16_access(ctx, instr, location)) {
++      unsigned shift = io.high_16bits ? 16u : 0u;
++      u_foreach_bit(i, write_mask) {
++         P_INDENT(ctx);
++         mesh_output_ref(ctx, instr, location, component + i);
++         if (msl_output_num_components(ctx, location) > 1u)
++            P(ctx, ".%c", "xyzw"[component + i]);
++         P(ctx, " = (");
++         mesh_output_ref(ctx, instr, location, component + i);
++         if (msl_output_num_components(ctx, location) > 1u)
++            P(ctx, ".%c", "xyzw"[component + i]);
++         P(ctx, " & 0x%xu) | (uint(as_type<ushort>(", ~(0xffffu << shift));
++         src_to_msl(ctx, &instr->src[0]);
++         if (num_components > 1u)
++            P(ctx, ".%c", "xyzw"[i]);
++         P(ctx, ")) << %uu);\n", shift);
++      }
++      return;
++   }
++
+    P_INDENT(ctx);
+    if (mesh_distance_ref(ctx, instr, location)) {
+       P(ctx, " = float(");
+@@ -1281,6 +1315,21 @@ mesh_load_output_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+       return;
+    }
+ 
++   if (mesh_packed16_access(ctx, instr, location)) {
++      unsigned shift = nir_intrinsic_io_semantics(instr).high_16bits ? 16u : 0u;
++      P(ctx, "as_type<%s>(%s(", msl_type_for_def(ctx->types, &instr->def),
++        msl_uint_type(16, instr->num_components));
++      for (unsigned i = 0; i < instr->num_components; i++) {
++         P(ctx, "%sushort(", i ? ", " : "");
++         mesh_output_ref(ctx, instr, location, component + i);
++         if (msl_output_num_components(ctx, location) > 1u)
++            P(ctx, ".%c", "xyzw"[component + i]);
++         P(ctx, " >> %uu)", shift);
++      }
++      P(ctx, "));\n");
++      return;
++   }
++
+    bool convert = varying_access_converts(location, instr);
+    if (convert)
+       P(ctx, "%s(", msl_type_for_def(ctx->types, &instr->def));
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 0e698b1..6919a47 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -2118,9 +2118,19 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+                          UINT32_MAX, nir_opts, NULL, NULL);
+    /* Second pass is required because some dEQP-VK.glsl.matrix.sub.dynamic.*
+     * would fail otherwise due to vertex outputting vec4 while fragments reading
+-    * vec3 when in reality only vec3 is needed. */
+-   nir_opt_varyings_bulk(nir_shaders, total_shaders, true, UINT32_MAX,
+-                         UINT32_MAX, nir_opts, NULL, NULL);
++    * vec3 when in reality only vec3 is needed.
++    *
++    * The first pass may pack two 16-bit varyings into one component, and
++    * merges the fragment shader loads of both halves, but scattered mesh
++    * output stores stay split. Another pass would then drop the high half
++    * stores, as no load of the high half is left. */
++   bool has_mesh = false;
++   for (uint32_t i = 0; i < total_shaders; i++)
++      has_mesh |= nir_shaders[i]->info.stage == MESA_SHADER_MESH;
++   if (!has_mesh) {
++      nir_opt_varyings_bulk(nir_shaders, total_shaders, true, UINT32_MAX,
++                            UINT32_MAX, nir_opts, NULL, NULL);
++   }
+ 
+    for (uint32_t i = 0; i < total_shaders; i++) {
+       struct kk_shader *prev_stage = i > 0 ? shaders[i - 1] : NULL;

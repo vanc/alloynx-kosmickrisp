@@ -1,0 +1,325 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: saltis <127887626+saltignefer@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 14:45:14 +0400
+Subject: [PATCH 18/23] kk: Split sparse operations into value and residency
+ operations
+
+NIR returns the residency code of a sparse operation in an extra result
+component, which MSL vectors cannot hold, while Metal returns it from
+the operation as resident(). Split sparse texture operations into a
+regular one for the value and one flagged with
+MSL_TEX_FLAG_SPARSE_RESIDENCY that only returns the residency code, 1
+when resident, printed as a Metal sparse operation. The Metal compiler
+merges the two again. Sparse image loads become a regular load and a
+one component load of the residency code, which the driver lowers.
+OpImageSparseTexelsResident and the residency code AND map to integer
+operations on that code.
+
+Generated-by: LLM
+(cherry picked from commit a62a569b8ec8a5dc10a9e79f478d345977e7636f)
+---
+ .../compiler/msl_nir_lower_common.c           | 134 ++++++++++++++++++
+ src/kosmickrisp/compiler/nir_to_msl.c         |  39 +++--
+ src/kosmickrisp/compiler/nir_to_msl.h         |   5 +
+ .../vulkan/kk_nir_lower_custom_border.c       |   6 +
+ src/kosmickrisp/vulkan/kk_shader.c            |   1 +
+ 5 files changed, 175 insertions(+), 10 deletions(-)
+
+diff --git a/src/kosmickrisp/compiler/msl_nir_lower_common.c b/src/kosmickrisp/compiler/msl_nir_lower_common.c
+index 27d2a4a..0404826 100644
+--- a/src/kosmickrisp/compiler/msl_nir_lower_common.c
++++ b/src/kosmickrisp/compiler/msl_nir_lower_common.c
+@@ -1125,3 +1125,137 @@ msl_nir_lower_multisample_alpha(nir_shader *s, bool alpha_to_coverage,
+ 
+    return progress;
+ }
++
++static nir_intrinsic_op
++sparse_load_to_load(nir_intrinsic_op op)
++{
++   switch (op) {
++   case nir_intrinsic_image_deref_sparse_load:
++      return nir_intrinsic_image_deref_load;
++   case nir_intrinsic_image_sparse_load:
++      return nir_intrinsic_image_load;
++   case nir_intrinsic_bindless_image_sparse_load:
++      return nir_intrinsic_bindless_image_load;
++   default:
++      return nir_num_intrinsics;
++   }
++}
++
++static bool
++lower_sparse_instr(nir_builder *b, nir_instr *instr, UNUSED void *data)
++{
++   b->cursor = nir_before_instr(instr);
++
++   if (instr->type == nir_instr_type_tex) {
++      nir_tex_instr *tex = nir_instr_as_tex(instr);
++      if (!tex->is_sparse)
++         return false;
++
++      unsigned n = nir_tex_instr_result_size(tex);
++
++      nir_tex_instr *value =
++         nir_instr_as_tex(nir_instr_clone(b->shader, instr));
++      value->is_sparse = false;
++      value->def.num_components = n;
++      nir_builder_instr_insert(b, &value->instr);
++
++      /* The result type must match the sampler type, so float textures
++       * return 1.0 for resident texels */
++      nir_alu_type base = nir_alu_type_get_base_type(tex->dest_type);
++      /* Gathers with four offsets are split into four gathers later, so ask
++       * for the residency of each offset now. Each covers the whole 2x2
++       * footprint of its offset, so this may report texels the gather does
++       * not return as non-resident. */
++      bool offsets = tex->op == nir_texop_tg4 &&
++                     nir_tex_instr_has_explicit_tg4_offsets(tex);
++      nir_def *code = NULL;
++      for (unsigned i = 0; i < (offsets ? 4 : 1); i++) {
++         nir_tex_instr *res =
++            nir_instr_as_tex(nir_instr_clone(b->shader, instr));
++         res->is_sparse = false;
++         res->backend_flags |= MSL_TEX_FLAG_SPARSE_RESIDENCY;
++         res->dest_type = base | 32;
++         res->def.num_components = n;
++         res->def.bit_size = 32;
++         if (offsets) {
++            memset(res->tg4_offsets, 0, sizeof(res->tg4_offsets));
++            nir_tex_instr_add_src(res, nir_tex_src_offset,
++                                  nir_imm_ivec2(b, tex->tg4_offsets[i][0],
++                                                tex->tg4_offsets[i][1]));
++         }
++         nir_builder_instr_insert(b, &res->instr);
++
++         nir_def *res_code = nir_channel(b, &res->def, 0);
++         if (base == nir_type_float)
++            res_code = nir_f2u32(b, res_code);
++         code = code ? nir_iand(b, code, res_code) : res_code;
++      }
++
++      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
++      for (unsigned i = 0; i < n; i++)
++         comps[i] = nir_channel(b, &value->def, i);
++      comps[n] = nir_u2uN(b, code, tex->def.bit_size);
++      nir_def_replace(&tex->def, nir_vec(b, comps, n + 1));
++      return true;
++   }
++
++   if (instr->type != nir_instr_type_intrinsic)
++      return false;
++
++   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++   switch (intr->intrinsic) {
++   case nir_intrinsic_is_sparse_texels_resident:
++      nir_def_replace(&intr->def, nir_ine_imm(b, intr->src[0].ssa, 0));
++      return true;
++   case nir_intrinsic_sparse_residency_code_and:
++      nir_def_replace(&intr->def,
++                      nir_iand(b, intr->src[0].ssa, intr->src[1].ssa));
++      return true;
++   default:
++      break;
++   }
++
++   nir_intrinsic_op load_op = sparse_load_to_load(intr->intrinsic);
++   if (load_op == nir_num_intrinsics || intr->def.num_components == 1)
++      return false;
++
++   unsigned n = intr->def.num_components - 1;
++
++   nir_intrinsic_instr *value =
++      nir_instr_as_intrinsic(nir_instr_clone(b->shader, instr));
++   value->intrinsic = load_op;
++   value->num_components = n;
++   value->def.num_components = n;
++   nir_builder_instr_insert(b, &value->instr);
++
++   /* A one component uint32 sparse load is only the residency code, which
++    * the driver looks up */
++   nir_intrinsic_instr *res =
++      nir_instr_as_intrinsic(nir_instr_clone(b->shader, instr));
++   res->num_components = 1;
++   res->def.num_components = 1;
++   res->def.bit_size = 32;
++   nir_intrinsic_set_dest_type(res, nir_type_uint32);
++   nir_builder_instr_insert(b, &res->instr);
++
++   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
++   for (unsigned i = 0; i < n; i++)
++      comps[i] = nir_channel(b, &value->def, i);
++   comps[n] = nir_u2uN(b, &res->def, intr->def.bit_size);
++   nir_def_replace(&intr->def, nir_vec(b, comps, n + 1));
++   return true;
++}
++
++/* Metal returns the texel and its residency from one sparse operation, but
++ * NIR packs the residency code into an extra component, which MSL vectors
++ * cannot hold. Split sparse operations into a regular one for the value and
++ * one that only returns the residency code, 1 when resident: a texture
++ * operation flagged with MSL_TEX_FLAG_SPARSE_RESIDENCY, which the Metal
++ * compiler merges with the other one again, or a one component image load,
++ * which the driver lowers. */
++bool
++msl_nir_lower_sparse(nir_shader *nir)
++{
++   return nir_shader_instructions_pass(nir, lower_sparse_instr,
++                                       nir_metadata_control_flow, NULL);
++}
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+index d79f24e..c5f64c2 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -2137,6 +2137,12 @@ tex_coord_swizzle(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+                              tex->coord_components, false, tex->is_array);
+ }
+ 
++static void
++tex_op_end(struct nir_to_msl_ctx *ctx, bool residency)
++{
++   P(ctx, residency ? ").resident() ? 1u : 0u);\n" : ");\n");
++}
++
+ static void
+ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+ {
+@@ -2147,6 +2153,19 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+ 
+    P_IND(ctx, "t%d = ", tex->def.index);
+ 
++   /* Only the residency of the texels, see msl_nir_lower_sparse */
++   bool residency = tex->backend_flags & MSL_TEX_FLAG_SPARSE_RESIDENCY;
++   const char *sparse = residency ? "sparse_" : "";
++   if (residency) {
++      const char *type = msl_type_for_def(ctx->types, &tex->def);
++      /* Sparse texel buffers have no residency in MSL */
++      if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF) {
++         P(ctx, "%s(1u);\n", type);
++         return;
++      }
++      P(ctx, "%s(", type);
++   }
++
+    switch (tex->op) {
+    case nir_texop_tex:
+    case nir_texop_txb:
+@@ -2161,9 +2180,9 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+       nir_src *comparator = nir_tex_get_src(tex, nir_tex_src_comparator);
+       src_to_msl(ctx, texhandle);
+       if (comparator) {
+-         P(ctx, ".sample_compare(");
++         P(ctx, ".%ssample_compare(", sparse);
+       } else {
+-         P(ctx, ".sample(");
++         P(ctx, ".%ssample(", sparse);
+       }
+       src_to_msl(ctx, sampler);
+       P(ctx, ", ");
+@@ -2198,28 +2217,28 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+          P(ctx, ", ");
+          src_to_msl(ctx, offset);
+       }
+-      P(ctx, ");\n");
++      tex_op_end(ctx, residency);
+       break;
+    }
+    case nir_texop_txf: {
+       src_to_msl(ctx, texhandle);
+-      P(ctx, ".read(");
++      P(ctx, ".%sread(", sparse);
+       tex_coord_swizzle(ctx, tex);
+       nir_src *lod = nir_tex_get_src(tex, nir_tex_src_lod);
+       if (lod) {
+          P(ctx, ", ");
+          src_to_msl(ctx, lod);
+       }
+-      P(ctx, ");\n");
++      tex_op_end(ctx, residency);
+       break;
+    }
+    case nir_texop_txf_ms:
+       src_to_msl(ctx, texhandle);
+-      P(ctx, ".read(");
++      P(ctx, ".%sread(", sparse);
+       tex_coord_swizzle(ctx, tex);
+       P(ctx, ", ");
+       src_to_msl(ctx, nir_tex_get_src(tex, nir_tex_src_ms_index));
+-      P(ctx, ");\n");
++      tex_op_end(ctx, residency);
+       break;
+    case nir_texop_txs: {
+       nir_src *lod = nir_tex_get_src(tex, nir_tex_src_lod);
+@@ -2270,9 +2289,9 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+       nir_src *comparator = nir_tex_get_src(tex, nir_tex_src_comparator);
+       src_to_msl(ctx, texhandle);
+       if (comparator) {
+-         P(ctx, ".gather_compare(");
++         P(ctx, ".%sgather_compare(", sparse);
+       } else {
+-         P(ctx, ".gather(");
++         P(ctx, ".%sgather(", sparse);
+       }
+       src_to_msl(ctx, sampler);
+       P(ctx, ", ");
+@@ -2297,7 +2316,7 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+          P(ctx, ", component::%c", "xyzw"[tex->component]);
+       }
+ 
+-      P(ctx, ");\n");
++      tex_op_end(ctx, residency);
+       break;
+    }
+ 
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.h b/src/kosmickrisp/compiler/nir_to_msl.h
+index 145ed27..f0bcb4f 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.h
++++ b/src/kosmickrisp/compiler/nir_to_msl.h
+@@ -109,6 +109,11 @@ bool msl_nir_lower_multisample_alpha(nir_shader *s, bool alpha_to_coverage,
+ 
+ bool msl_gather_uses_per_draw_data(nir_shader *nir);
+ 
++/* nir_tex_instr::backend_flags bit of texture operations that only return
++ * whether the texels are resident, see msl_nir_lower_sparse */
++#define MSL_TEX_FLAG_SPARSE_RESIDENCY (1u << 7)
++bool msl_nir_lower_sparse(nir_shader *nir);
++
+ static const nir_shader_compiler_options kk_nir_options = {
+    .lower_fdph = true,
+    .has_fsub = true,
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_custom_border.c b/src/kosmickrisp/vulkan/kk_nir_lower_custom_border.c
+index 232fc1d..c56e8a0 100644
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_custom_border.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_custom_border.c
+@@ -12,6 +12,8 @@
+ 
+ #include "kk_shader.h"
+ 
++#include "kosmickrisp/compiler/nir_to_msl.h"
++
+ #include "nir.h"
+ #include "nir_builder.h"
+ #include "nir_builtin_builder.h"
+@@ -38,6 +40,10 @@ lower(nir_builder *b, nir_tex_instr *tex, UNUSED void *_data)
+    if (!nir_tex_instr_need_sampler(tex) || nir_tex_instr_is_query(tex))
+       return false;
+ 
++   /* Residency is not a color, see msl_nir_lower_sparse */
++   if (tex->backend_flags & MSL_TEX_FLAG_SPARSE_RESIDENCY)
++      return false;
++
+    /* XXX: this is a really weird edge case, is this even well-defined? */
+    if (tex->is_shadow)
+       return false;
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 94d4ee6..8caaff8 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -80,6 +80,7 @@ kk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
+    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+ 
+    msl_preprocess_nir(nir);
++   NIR_PASS(_, nir, msl_nir_lower_sparse);
+ 
+    if (instance->drirc.misc.position_always_invariant)
+       NIR_PASS(_, nir, nir_propagate_invariant, true);

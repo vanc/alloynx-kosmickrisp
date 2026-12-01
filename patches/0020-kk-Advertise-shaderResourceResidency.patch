@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: saltis <127887626+saltignefer@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 14:48:15 +0400
+Subject: [PATCH 20/23] kk: Advertise shaderResourceResidency
+
+Sparse operations and residency queries now work for sampled and storage
+images, so expose the feature wherever sparse binding is supported.
+
+All 1800 supported dEQP-VK.sparse_resources.shader_intrinsics.* and
+1004 dEQP-VK.glsl.texture_functions.*sparse* tests pass. The rest need
+3D sparse images, formats without sparse support, 64-bit image atomics
+or an exclusive compute queue. The non-strict
+dEQP-VK.sparse_resources.buffer.texel_buffers.sparse_residency.* tests,
+which this exposes, fail to create texel buffer views of sparse buffers:
+Metal has no textures on placement sparse buffers. Every texel buffer a
+shader can access is therefore resident.
+
+Generated-by: LLM
+(cherry picked from commit abf3414bb394b6764f5b2daad37a9ae665569651)
+---
+ src/kosmickrisp/vulkan/kk_physical_device.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 881abf1..0e96771 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -269,6 +269,7 @@ kk_get_device_features(
+          info->supports_sparse &&
+          (info->supported_sample_counts & VK_SAMPLE_COUNT_8_BIT),
+       .sparseResidencyAliased = info->supports_sparse,
++      .shaderResourceResidency = info->supports_sparse,
+       .shaderSampledImageArrayDynamicIndexing = true,
+       .shaderStorageBufferArrayDynamicIndexing = true,
+       .shaderStorageImageArrayDynamicIndexing = true,
