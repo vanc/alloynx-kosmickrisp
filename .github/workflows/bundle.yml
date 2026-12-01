@@ -1,0 +1,133 @@
+# Builds the KosmicKrisp ICD bundle for a tag of this repository and publishes it as a
+# GitHub Release: kosmickrisp-<commit>.tar.gz and its .sha256. MANUAL ONLY: run it from
+# the Actions tab (or `gh workflow run bundle.yml -f tag=k1`) after tagging. AlloyNX pins
+# the tarball's SHA-256 (printed in the release notes and the job summary).
+name: bundle
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag of this repository to build and release (e.g. k1)"
+        required: true
+        type: string
+
+# Nothing by default; the one job below asks for what it needs.
+permissions: {}
+
+concurrency:
+  group: bundle-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  SDK_VERSION: 1.4.363.1
+  # SHA-256 of vulkansdk-macos-1.4.363.1.zip, from LunarG's sha endpoint
+  # (https://sdk.lunarg.com/sdk/sha/1.4.363.1/mac/vulkan_sdk.zip.txt).
+  SDK_SHA256: a65c707cf0a32bf8c2ca6b9af1985b7af61dbadfc19b352dae51a323f3a547a6
+  MESON_VERSION: 1.8.4
+
+jobs:
+  bundle:
+    # macos-26: Apple Silicon (arm64), and the OS the driver targets: the build uses
+    # MACOSX_DEPLOYMENT_TARGET=26.0 and the macOS 26 SDK, which this image's default
+    # Xcode (26.x) carries. macos-15 would need Xcode 26 selected by hand and its SDK
+    # would not match what the recipe was developed against.
+    runs-on: macos-26
+    timeout-minutes: 240
+    permissions:
+      # Only to create the Release and upload its assets. The token is never given to
+      # checkout's git config (persist-credentials: false) nor to any step but the last.
+      contents: write
+    steps:
+      - name: Check the tag input
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$TAG" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "bad tag: $TAG"; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: Self-tests (packaging determinism, path check)
+        run: tests/test.sh
+
+      - name: Cache Homebrew downloads and the Vulkan SDK installer
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/Library/Caches/Homebrew/downloads
+            ~/kk-sdk-cache
+          key: kk-${{ runner.os }}-${{ runner.arch }}-sdk${{ env.SDK_VERSION }}-${{ hashFiles('.github/workflows/bundle.yml') }}
+
+      - name: Install LLVM, SPIRV-LLVM-Translator, libclc, pkgconf, Python
+        # Homebrew cannot pin a version: build.sh refuses anything but LLVM 23.1.x,
+        # SPIRV-LLVM-Translator 23.1 and libclc at LLVM's own version, and records
+        # the versions it built with in provenance.json.
+        run: |
+          brew update
+          brew install llvm spirv-llvm-translator libclc pkgconf python@3.13
+
+      - name: Install Meson (pinned)
+        run: |
+          "$(brew --prefix python@3.13)/bin/python3.13" -m venv "$HOME/kk-tools"
+          "$HOME/kk-tools/bin/pip" install --disable-pip-version-check "meson==$MESON_VERSION"
+          echo "$HOME/kk-tools/bin" >> "$GITHUB_PATH"
+
+      - name: Install the LunarG Vulkan SDK (non-interactive)
+        run: |
+          mkdir -p "$HOME/kk-sdk-cache"
+          zip="$HOME/kk-sdk-cache/vulkansdk-macos-$SDK_VERSION.zip"
+          if ! { [[ -f "$zip" ]] && echo "$SDK_SHA256  $zip" | shasum -a 256 -c -; }; then
+            curl --fail --location --retry 3 --output "$zip" \
+              "https://sdk.lunarg.com/sdk/download/$SDK_VERSION/mac/vulkansdk-macos-$SDK_VERSION.zip"
+            echo "$SDK_SHA256  $zip" | shasum -a 256 -c -
+          fi
+          unpack="$RUNNER_TEMP/sdk-installer"
+          rm -rf "$unpack"; mkdir -p "$unpack"
+          unzip -q "$zip" -d "$unpack"
+          sudo "$unpack/InstallVulkan-$SDK_VERSION.app/Contents/MacOS/InstallVulkan-$SDK_VERSION" \
+            --root "$HOME/VulkanSDK/$SDK_VERSION" --accept-licenses --default-answer \
+            --confirm-command install
+          sudo chown -R "$(id -u):$(id -g)" "$HOME/VulkanSDK"
+          test -x "$HOME/VulkanSDK/$SDK_VERSION/macOS/bin/vulkaninfo"
+
+      - name: Build the bundle
+        env:
+          PATCHES_URL: https://github.com/${{ github.repository }}
+          PATCHES_REV: ${{ inputs.tag }}
+        run: |
+          export VULKAN_SDK="$HOME/VulkanSDK/$SDK_VERSION/macOS"
+          export PYTHON="$(brew --prefix python@3.13)/bin/python3.13"
+          ./build.sh "$RUNNER_TEMP/bundle" 3
+
+      - name: Package
+        run: |
+          ./package.sh "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/release"
+          ls -l "$RUNNER_TEMP/release"
+
+      - name: Create or update the Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          cd "$RUNNER_TEMP/release"
+          tarball=$(ls kosmickrisp-*.tar.gz)
+          digest=$(cut -d' ' -f1 "$tarball.sha256")
+          {
+            echo "KosmicKrisp ICD bundle built by this workflow from tag \`$TAG\`."
+            echo
+            echo "SHA-256 of \`$tarball\` (AlloyNX pins this):"
+            echo
+            echo "    $digest"
+          } > notes.md
+          cp notes.md "$GITHUB_STEP_SUMMARY"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "$TAG" --notes-file notes.md
+          fi
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+            "$tarball" "$tarball.sha256"

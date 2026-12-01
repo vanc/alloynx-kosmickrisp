@@ -30,7 +30,30 @@ committer, and checks the result against `RESULT`: the source tree, and the comm
 follows from it. The same input gives the same commit on every machine, so a build can pin
 that commit.
 
-AlloyNX's `tools/kosmickrisp/build.sh` builds the ICD bundle from the resulting commit.
+## Building and releasing the bundle
+
+This repository is the producer of the ICD bundle AlloyNX loads; AlloyNX only downloads it.
+
+- `build.sh OUTPUT_DIRECTORY [JOBS]` fetches Mesa at `BASE`, runs `apply.sh`, builds with
+  Meson/Ninja and stages the bundle: `libvulkan_kosmickrisp.dylib`, `icd.json`,
+  `provenance.json` (Mesa URL and commit, this repository and rev, toolchain and SDK
+  versions, no local paths), `SHA256SUMS`, and the licence texts a binary distribution of
+  the statically linked LLVM, SPIRV-LLVM-Translator, libclc and SPIRV-Tools needs. It
+  refuses a bundle in which any file contains `/Users/` or the builder's home directory
+  (`bundle_tool.py verify`).
+- `package.sh BUNDLE_DIR OUTPUT_DIR` writes `kosmickrisp-<commit>.tar.gz` and
+  `kosmickrisp-<commit>.tar.gz.sha256` deterministically (sorted entries, fixed mtime from
+  `SOURCE_DATE_EPOCH`, uid/gid 0, no extended attributes).
+- `.github/workflows/bundle.yml` (manual only: Actions tab, or
+  `gh workflow run bundle.yml -f tag=k1`) runs both on an Apple Silicon `macos-26`
+  runner for an existing tag and creates or updates that tag's GitHub Release with the
+  tarball and its `.sha256`; the SHA-256 is in the release notes.
+- `tests/test.sh` checks the packaging determinism and the path check (no build, no network).
+
+**A bundle's identity is its tarball's SHA-256.** The `.sha256` of the release asset is
+what AlloyNX pins (`KOSMICKRISP_BUNDLE_SHA256` in its `Makefile`); it verifies the tarball
+before extracting. Rebuilding a release changes the asset, so re-pin after a rebuild.
+Building locally with `build.sh` is for development and evidence, not for the release.
 
 ## Series
 
