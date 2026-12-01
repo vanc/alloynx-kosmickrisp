@@ -87,7 +87,13 @@ jobs:
           unpack="$RUNNER_TEMP/sdk-installer"
           rm -rf "$unpack"; mkdir -p "$unpack"
           unzip -q "$zip" -d "$unpack"
-          sudo "$unpack/InstallVulkan-$SDK_VERSION.app/Contents/MacOS/InstallVulkan-$SDK_VERSION" \
+          # The installer's name follows LunarG's packaging (it has changed between
+          # releases): take the one .app in the zip and the executable named after it.
+          apps=("$unpack"/*.app)
+          [[ ${#apps[@]} -eq 1 && -d "${apps[0]}" ]] || { ls -la "$unpack"; echo "expected one .app"; exit 1; }
+          installer="${apps[0]}/Contents/MacOS/$(basename "${apps[0]}" .app)"
+          [[ -x "$installer" ]] || { ls -la "${apps[0]}/Contents/MacOS"; echo "no installer at $installer"; exit 1; }
+          sudo "$installer" \
             --root "$HOME/VulkanSDK/$SDK_VERSION" --accept-licenses --default-answer \
             --confirm-command install
           sudo chown -R "$(id -u):$(id -g)" "$HOME/VulkanSDK"
