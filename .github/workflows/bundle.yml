@@ -108,6 +108,14 @@ jobs:
           export PYTHON="$(brew --prefix python@3.13)/bin/python3.13"
           ./build.sh "$RUNNER_TEMP/bundle" 3
 
+      - name: Show the build logs (on failure)
+        if: failure()
+        run: |
+          for f in "$RUNNER_TEMP"/bundle-build/evidence/*; do
+            [[ -f "$f" ]] || continue
+            echo "::group::$(basename "$f")"; tail -n 80 "$f"; echo "::endgroup::"
+          done
+
       - name: Package
         run: |
           ./package.sh "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/release"

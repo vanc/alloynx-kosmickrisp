@@ -166,7 +166,7 @@ printf '%s\n' "${options[@]}" > "$evidence/meson-options.txt"
     xcrun --sdk macosx --show-sdk-version
     "$llvm_prefix/bin/llvm-config" --version
     "$PKG_CONFIG" --modversion SPIRV-Tools LLVMSPIRVLib libclc
-} > "$evidence/toolchain.txt" 2>&1
+} > "$evidence/toolchain.txt" 2>&1 || fail "toolchain probe failed: $(cat "$evidence/toolchain.txt")"
 "$meson" setup "$build_directory/build" "$source_checkout" "${options[@]}" \
     > "$evidence/configure.log" 2>&1 || fail "meson setup failed: $evidence/configure.log"
 "$ninja" -C "$build_directory/build" -j "$jobs" \
