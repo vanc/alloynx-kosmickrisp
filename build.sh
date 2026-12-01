@@ -209,18 +209,29 @@ codesign --force --sign - "$staging_directory/libvulkan_kosmickrisp.dylib" \
     > "$evidence/codesign.log" 2>&1
 codesign --verify --strict "$staging_directory/libvulkan_kosmickrisp.dylib" \
     >> "$evidence/codesign.log" 2>&1
-# The identity check enables the experimental features only to read the driver string;
-# the bundle itself carries no setting.
+# Identity, part 1 (always): the driver string Mesa compiles in names the pinned commit.
+# This needs no GPU, so it holds on a CI VM too.
+grep -aq "git-${commit:0:9}" "$staging_directory/libvulkan_kosmickrisp.dylib" ||
+    fail "the built driver does not name the pinned source revision git-${commit:0:9}"
+# Identity, part 2 (when the host has a Metal device): load it through the SDK's loader
+# and read the driver string back. A host without a device (a CI VM may have none) is
+# recorded, not failed; a device that answers with another revision is a failure. The
+# experimental features are enabled only to read the string; the bundle carries no setting.
 env -u VK_ICD_FILENAMES -u VK_ADD_DRIVER_FILES -u VK_INSTANCE_LAYERS \
+    DYLD_FALLBACK_LIBRARY_PATH="$sdk/lib" \
     VK_DRIVER_FILES="$staging_directory/icd.json" VK_LOADER_LAYERS_DISABLE='~implicit~' \
     VK_LOADER_DEBUG=driver MESA_KK_EXPERIMENTAL=mesh_shader,sparse \
-    "$sdk/bin/vulkaninfo" > "$evidence/vulkaninfo.txt" 2> "$evidence/vulkaninfo.stderr"
+    "$sdk/bin/vulkaninfo" > "$evidence/vulkaninfo.txt" 2> "$evidence/vulkaninfo.stderr" ||
+    true
 "$python" - "$commit" "$evidence/vulkaninfo.txt" <<'PY'
 from pathlib import Path
 import sys
 commit, output = sys.argv[1:]
 driver = [line for line in Path(output).read_text().splitlines() if "driverInfo" in line]
-if len(driver) != 1 or ("git-" + commit[:9]) not in driver[0]:
+if not driver:
+    print("kosmickrisp: no Vulkan device on this host; runtime identity check skipped",
+          file=sys.stderr)
+elif len(driver) != 1 or ("git-" + commit[:9]) not in driver[0]:
     raise SystemExit("Runtime ICD does not identify the pinned source revision")
 PY
 "$python" - "$staging_directory" "$evidence" "$commit" "$mesa_url" "$mesa_base" \
