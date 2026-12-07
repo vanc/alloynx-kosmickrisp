@@ -6,8 +6,9 @@ over Metal) to build the KosmicKrisp ICD it bundles on macOS.
 AlloyNX needs two features upstream KosmicKrisp does not have yet: **VK_EXT_mesh_shader**
 and **sparse residency** (sparse buffers and images). The series takes them from
 [saltignefer/kosmickrisp](https://github.com/saltignefer/kosmickrisp), with authorship and
-the original commit kept on every pick, plus three small compatibility commits for the
-Mesa revision below.
+the original commit kept on every pick, plus small compatibility commits for the
+Mesa revision below, and a fix for undefined behaviour in the NIR to MSL integer
+arithmetic (0024; see below).
 
 This repository holds patches, not a Mesa fork. Each patch is meant to go upstream; a
 patch leaves this series once Mesa has merged its change.
@@ -82,6 +83,7 @@ Building locally with `build.sh` is for development and evidence, not for the re
 | 0021 | kk: Wait for all completion handlers before destroying the device | saltis | 22c81b6e4001 |
 | 0022 | kk: Gate placement sparse on the runtime capability | vanc | AlloyNX compatibility |
 | 0023 | kk: Flush sparse aliases across intra-encoder barriers | vanc | AlloyNX compatibility |
+| 0024 | kk: Compute wrapping integer ops unsigned in MSL | vanc | AlloyNX fix |
 
 ## Status
 
@@ -92,6 +94,15 @@ Building locally with `build.sh` is for development and evidence, not for the re
   - mesh limits below the Vulkan minimums;
   - residency reporting for storage images;
   - ordering of sparse binds against queue waits.
+
+## Integer wrap fix (0024)
+
+NIR integer add, sub, mul, neg and shl wrap, and its shifts mask the count; the MSL the
+driver emitted used signed C++ operators, whose overflow is undefined, and the Metal
+compiler exploits that. 0024 does those operations in unsigned arithmetic, masks shift
+counts, and prints a typed zero for an undefined scalar source. Known follow-ups it does
+not cover: signed divide and remainder of x/0 and INT_MIN/-1, `iabs(INT_MIN)`, 8 and 16 bit
+operands, the INT64_MIN literal. It is meant for upstream Mesa.
 
 ## Licence
 

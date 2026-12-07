@@ -1,0 +1,218 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vanc <588742+vanc@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 01:12:19 +0000
+Subject: [PATCH 24/24] kk: Compute wrapping integer ops unsigned in MSL
+
+NIR integer add, sub, mul, neg and shl wrap modulo 2^N, and NIR shifts
+mask the count to the bit size (nir_opt_algebraic deletes a program's own
+`& (bits - 1)` because of that). The MSL that nir_to_msl emits used plain
+C++ signed operators, whose overflow is undefined behaviour, and a shift
+count at or above the bit size, which is undefined as well. The Metal
+backend (LLVM) exploits both. For example it folds 0 - (x << 31) to 0
+and assumes a 16x16 partial product of a 32-bit multiply stays below
+INT_MAX, so guest integer code that relies on the wrap computes wrong
+results.
+
+Emit the wrapping operations in unsigned arithmetic when the result type
+is inferred signed:
+
+  t = as_type<int>(as_type<uint>(a) * as_type<uint>(b));
+  t = as_type<int>(-as_type<uint>(a));
+  t = as_type<int>(as_type<uint>(a) << (count & 31));
+
+for 32 and 64 bit iadd, isub, imul, ineg and ishl. Mask the shift count
+with bit_size - 1 for ishl, ishr and ushr, at every width.
+
+A scalar undefined source was printed as a bare `00`, an int. With a
+64-bit operand the new as_type<ulong>(00) is a size mismatch Metal
+rejects, so print a typed zero, `ulong(0)`, instead.
+
+Evidence: AlloyNX's alloy-shader tests, run on KosmicKrisp through
+Vulkan, went from 2408 passed and 2 failed to 2410 passed and 0 failed
+(MESA_KK_DEBUG=msl shows the change). The two failures were a signed
+divide by 7 built from a 32x32 high multiply, `t650 = t649 * int(37449)`
+in the old MSL, and a shift-and-negate carry,
+`t1662 = t1648 << int(2); t1663 = -t1662; t1664 = t1663 + t1661`.
+
+Not covered, left for follow-ups: idiv, irem and imod of x/0 and
+INT_MIN/-1 emit plain signed / and %, which NIR defines and C++ does not;
+iabs(INT_MIN); 8 and 16 bit operands, which C++ promotes to int; the
+INT64_MIN literal.
+---
+ src/kosmickrisp/compiler/msl_private.h        |  2 +
+ src/kosmickrisp/compiler/msl_type_inference.c | 17 ++++
+ src/kosmickrisp/compiler/nir_to_msl.c         | 78 ++++++++++++++++++-
+ 3 files changed, 94 insertions(+), 3 deletions(-)
+
+diff --git a/src/kosmickrisp/compiler/msl_private.h b/src/kosmickrisp/compiler/msl_private.h
+index a04cda3..7b3042a 100644
+--- a/src/kosmickrisp/compiler/msl_private.h
++++ b/src/kosmickrisp/compiler/msl_private.h
+@@ -55,6 +55,8 @@ struct nir_to_msl_ctx {
+ struct hash_table *msl_infer_types(nir_shader *shader);
+ 
+ const char *msl_type_for_def(struct hash_table *types, nir_def *def);
++const char *msl_wrapping_uint_type_for_def(struct hash_table *types,
++                               nir_def *def);
+ 
+ const char *msl_uint_type(uint8_t bit_size, uint8_t num_components);
+ 
+diff --git a/src/kosmickrisp/compiler/msl_type_inference.c b/src/kosmickrisp/compiler/msl_type_inference.c
+index b9c6d03..56ca3e3 100644
+--- a/src/kosmickrisp/compiler/msl_type_inference.c
++++ b/src/kosmickrisp/compiler/msl_type_inference.c
+@@ -755,6 +755,23 @@ msl_type_for_def(struct hash_table *types, nir_def *def)
+    return ti_type_to_msl_type(type, def->bit_size, def->num_components);
+ }
+ 
++/* NIR integer add/sub/mul/neg/shl wrap modulo 2^N, but C++/MSL signed
++ * arithmetic does not: it is undefined on overflow and the Metal backend
++ * (LLVM) exploits that (nsw/poison), e.g. folding 0 - (x << 31) to 0 and
++ * assuming 16x16 partial products stay below INT_MAX. When the result of such
++ * an op is inferred as a signed type, return the unsigned type of the same
++ * shape so the caller can do the arithmetic there and cast back. NULL when the
++ * op is already unsigned (or not a 32/64-bit integer). */
++const char *
++msl_wrapping_uint_type_for_def(struct hash_table *types, nir_def *def)
++{
++   if (get_type(types, def) != TYPE_INT)
++      return NULL;
++   if (def->bit_size != 32 && def->bit_size != 64)
++      return NULL;
++   return ti_type_to_msl_type(TYPE_UINT, def->bit_size, def->num_components);
++}
++
+ const char *
+ msl_type_for_src(struct hash_table *types, nir_src *src)
+ {
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+index c5f64c2..03268da 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -181,7 +181,9 @@ src_to_msl(struct nir_to_msl_ctx *ctx, nir_src *src)
+    }
+    if (nir_src_is_undef(*src)) {
+       if (src->ssa->num_components == 1) {
+-         P(ctx, "00");
++         /* Typed: a bare literal is a 4-byte int, which as_type<> rejects
++          * for 64-bit (and other mismatched) destinations. */
++         P(ctx, "%s(0)", msl_type_for_src(ctx->types, src));
+       } else {
+          P(ctx, "%s(", msl_type_for_src(ctx->types, src));
+          for (int i = 0; i < src->ssa->num_components; i++) {
+@@ -265,6 +267,66 @@ alu_funclike_precise(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr,
+       alu_src_to_msl(ctx, instr, 1);                                           \
+    } while (0)
+ 
++/* NIR shifts mask the count to the bit size of the shifted value
++ * (nir_opcodes.py), and nir_opt_algebraic deletes a program's own
++ * `& (bits - 1)` for that reason. MSL (C++) leaves a count >= the bit size
++ * undefined, so the mask must be emitted. */
++static void
++alu_shift_count_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr)
++{
++   P(ctx, "(");
++   alu_src_to_msl(ctx, instr, 1);
++   P(ctx, " & %u)", instr->def.bit_size - 1u);
++}
++
++/* Integer ops whose NIR semantics wrap: do the arithmetic unsigned and cast
++ * back when the result is inferred signed (signed overflow is UB in MSL).
++ * For a shift (rhs_is_count) the count is masked and keeps its own type,
++ * which type inference unifies with the result's and so is often signed. */
++static void
++alu_wrapping_binop(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr,
++                   const char *op, bool rhs_is_count)
++{
++   const char *u = msl_wrapping_uint_type_for_def(ctx->types, &instr->def);
++   if (!u) {
++      if (rhs_is_count) {
++         alu_src_to_msl(ctx, instr, 0);
++         P(ctx, " %s ", op);
++         alu_shift_count_to_msl(ctx, instr);
++      } else {
++         ALU_BINOP(op);
++      }
++      return;
++   }
++   P(ctx, "as_type<%s>(as_type<%s>(", msl_type_for_def(ctx->types, &instr->def),
++     u);
++   alu_src_to_msl(ctx, instr, 0);
++   if (rhs_is_count) {
++      P(ctx, ") %s ", op);
++      alu_shift_count_to_msl(ctx, instr);
++      P(ctx, ")");
++   } else {
++      P(ctx, ") %s as_type<%s>(", op, u);
++      alu_src_to_msl(ctx, instr, 1);
++      P(ctx, "))");
++   }
++}
++
++static void
++alu_wrapping_ineg(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr)
++{
++   const char *u = msl_wrapping_uint_type_for_def(ctx->types, &instr->def);
++   if (!u) {
++      P(ctx, "-");
++      alu_src_to_msl(ctx, instr, 0);
++      return;
++   }
++   P(ctx, "as_type<%s>(-as_type<%s>(",
++     msl_type_for_def(ctx->types, &instr->def), u);
++   alu_src_to_msl(ctx, instr, 0);
++   P(ctx, "))");
++}
++
+ static bool
+ alu_has_const_src(const nir_alu_instr *instr, unsigned count)
+ {
+@@ -303,6 +365,8 @@ alu_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr)
+       P(ctx, " < 0) ? -1 : 1)");
+       break;
+    case nir_op_iadd:
++      alu_wrapping_binop(ctx, instr, "+", false);
++      break;
+    case nir_op_fadd:
+       ALU_BINOP("+");
+       break;
+@@ -311,10 +375,14 @@ alu_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr)
+       alu_funclike(ctx, instr, "addsat");
+       break;
+    case nir_op_isub:
++      alu_wrapping_binop(ctx, instr, "-", false);
++      break;
+    case nir_op_fsub:
+       ALU_BINOP("-");
+       break;
+    case nir_op_imul:
++      alu_wrapping_binop(ctx, instr, "*", false);
++      break;
+    case nir_op_fmul:
+       if (!(ctx->disabled_workarounds & BITFIELD64_BIT(14)) &&
+           (nir_alu_instr_is_inf_preserve(instr) ||
+@@ -332,11 +400,13 @@ alu_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr)
+       ALU_BINOP("%");
+       break;
+    case nir_op_ishl:
+-      ALU_BINOP("<<");
++      alu_wrapping_binop(ctx, instr, "<<", true);
+       break;
+    case nir_op_ishr:
+    case nir_op_ushr:
+-      ALU_BINOP(">>");
++      alu_src_to_msl(ctx, instr, 0);
++      P(ctx, " >> ");
++      alu_shift_count_to_msl(ctx, instr);
+       break;
+    case nir_op_ige:
+    case nir_op_uge:
+@@ -633,6 +703,8 @@ alu_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr)
+       alu_src_to_msl(ctx, instr, 0);
+       break;
+    case nir_op_ineg:
++      alu_wrapping_ineg(ctx, instr);
++      break;
+    case nir_op_fneg:
+       P(ctx, "-");
+       alu_src_to_msl(ctx, instr, 0);
