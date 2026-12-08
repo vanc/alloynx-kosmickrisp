@@ -1,4 +1,4 @@
 # What apply.sh must produce on BASE. The tree is the source the driver is built from;
 # the commit follows from it with the fixed committer apply.sh uses.
-tree=cc4a76624af2d7efea5253344b5b0357c1664719
-commit=a9c5e364358fc33f708cd5e1afb43b29ff63605f
+tree=df58c7ba18677bf85fa591329c1616b4f7534f17
+commit=527fccc54cb8383196ef892bbfc2fb737e8676cc

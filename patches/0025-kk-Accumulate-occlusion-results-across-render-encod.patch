@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vanc <588742+vanc@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 02:07:26 +0000
+Subject: [PATCH 25/25] kk: Accumulate occlusion results across render encoders
+
+A query that spans more than one Metal render encoder lost every segment
+but the last. Anything that ends the encoder inside an active query, such
+as the compute pass that zeroes the arguments of a predicated draw, starts
+a new encoder, and each new encoder resets the visibility counter at the
+query's offset by default.
+
+Set the render pass descriptor's visibility result type to accumulate, so
+each encoder adds its samples to the slot. vkCmdResetQueryPool and slot
+allocation already zero the slot before use, so results of a query that is
+reset and reused do not carry over.
+---
+ src/kosmickrisp/bridge/mtl_render_state.m | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/kosmickrisp/bridge/mtl_render_state.m b/src/kosmickrisp/bridge/mtl_render_state.m
+index 13c06c8..4fc4245 100644
+--- a/src/kosmickrisp/bridge/mtl_render_state.m
++++ b/src/kosmickrisp/bridge/mtl_render_state.m
+@@ -267,6 +267,12 @@ mtl_render_pass_descriptor_set_visibility_buffer(mtl_render_pass_descriptor *des
+       MTL4RenderPassDescriptor *desc = (MTL4RenderPassDescriptor *)descriptor;
+       id<MTLBuffer> buffer = (id<MTLBuffer>)visibility_buffer;
+       desc.visibilityResultBuffer = buffer;
++      /* A query can span several render encoders (predicated draws, barriers
++       * and descriptor changes all end the current one). By default every
++       * encoder resets the counter it writes, so only the last segment would
++       * survive. Accumulate adds each segment to the query slot, which
++       * vkCmdResetQueryPool zeroes before the query is used. */
++      desc.visibilityResultType = MTLVisibilityResultTypeAccumulate;
+    }
+ }
+ 
