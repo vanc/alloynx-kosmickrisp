@@ -10,8 +10,8 @@
 # evidence (logs, toolchain versions). Output: libvulkan_kosmickrisp.dylib, icd.json
 # (library_path relative to it), provenance.json, SHA256SUMS, and the licence texts a
 # binary distribution of the statically linked LLVM, SPIRV-LLVM-Translator, libclc and
-# SPIRV-Tools needs (LICENSE-*). Mesh shaders and sparse binding stay off in the driver:
-# they are opt-in through MESA_KK_EXPERIMENTAL.
+# SPIRV-Tools needs (LICENSE-*). Mesh shaders and sparse binding are on in the driver where
+# the device supports them; no environment variable is involved.
 #
 # Environment (all optional):
 #   MESA_SRC       a local Mesa repository that has BASE's commit (saves the fetch).
@@ -215,12 +215,11 @@ grep -aq "git-${commit:0:9}" "$staging_directory/libvulkan_kosmickrisp.dylib" ||
     fail "the built driver does not name the pinned source revision git-${commit:0:9}"
 # Identity, part 2 (when the host has a Metal device): load it through the SDK's loader
 # and read the driver string back. A host without a device (a CI VM may have none) is
-# recorded, not failed; a device that answers with another revision is a failure. The
-# experimental features are enabled only to read the string; the bundle carries no setting.
+# recorded, not failed; a device that answers with another revision is a failure.
 env -u VK_ICD_FILENAMES -u VK_ADD_DRIVER_FILES -u VK_INSTANCE_LAYERS \
     DYLD_FALLBACK_LIBRARY_PATH="$sdk/lib" \
     VK_DRIVER_FILES="$staging_directory/icd.json" VK_LOADER_LAYERS_DISABLE='~implicit~' \
-    VK_LOADER_DEBUG=driver MESA_KK_EXPERIMENTAL=mesh_shader,sparse \
+    VK_LOADER_DEBUG=driver \
     "$sdk/bin/vulkaninfo" > "$evidence/vulkaninfo.txt" 2> "$evidence/vulkaninfo.stderr" ||
     true
 "$python" - "$commit" "$evidence/vulkaninfo.txt" <<'PY'

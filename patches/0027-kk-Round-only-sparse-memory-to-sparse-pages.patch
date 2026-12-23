@@ -1,0 +1,443 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vanc <588742+vanc@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 06:41:47 +0000
+Subject: [PATCH 27/30] kk: Round only sparse memory to sparse pages
+
+With the sparse features enabled, kk_alloc_bo made every heap sparse
+capable: Metal rounds such a heap to 64 KiB pages, so a 4 KiB allocation
+took 64 KiB (16 KiB without), and one just over a page took up to 60 KiB
+more. Every internal buffer (command, query, descriptor and event memory)
+paid it as well.
+
+Memory can only back a sparse bind if the resource says so through
+memoryTypeBits. Add a second memory type, a copy of the first and listed
+after it, that sparse buffers and images report as the only type they bind.
+Only heaps of that type are sparse capable; the type comes last so
+applications that take the first type that fits keep the plain one. A
+sparse bind of memory of any other type is refused before the queue waits,
+instead of reaching Metal.
+
+Metal cannot say whether a heap it did not create that way can back sparse
+resources (the descriptor's maxCompatiblePlacementSparsePageSize is not a
+heap property), so the driver marks the heaps it creates sparse capable
+with an associated object on the heap, which follows the heap through
+export and import. The memory type bits of the Metal-handle properties
+query offer the sparse type only for a marked heap, those of the
+host-pointer query never, and importing any other heap or host memory as
+the sparse type fails with VK_ERROR_INVALID_EXTERNAL_HANDLE.
+Exporting a sparse-type heap and importing it as that type keeps working.
+Without this an unmarked heap imported as the sparse type reached Metal's
+bind and aborted the process. The documentation describes the types.
+
+Measured on an M4 Max with the sparse features enabled: allocations of
+256 B to 16 KiB cost 16 KiB in the plain type and 64 KiB in the sparse type;
+69632 B cost 80 KiB and 128 KiB; 64 KiB and larger multiples cost the same
+in both.
+---
+ docs/drivers/kosmickrisp.rst                |  9 +++++
+ src/kosmickrisp/bridge/mtl_heap.h           |  4 +++
+ src/kosmickrisp/bridge/mtl_heap.m           | 25 ++++++++++++-
+ src/kosmickrisp/bridge/stubs/mtl_heap.c     |  6 ++++
+ src/kosmickrisp/vulkan/kk_bo.c              | 19 +++++++---
+ src/kosmickrisp/vulkan/kk_bo.h              | 11 ++++++
+ src/kosmickrisp/vulkan/kk_buffer.c          |  3 +-
+ src/kosmickrisp/vulkan/kk_device_memory.c   | 29 ++++++++++++---
+ src/kosmickrisp/vulkan/kk_image.c           |  3 +-
+ src/kosmickrisp/vulkan/kk_physical_device.c | 11 ++++++
+ src/kosmickrisp/vulkan/kk_physical_device.h | 24 +++++++++++++
+ src/kosmickrisp/vulkan/kk_sparse.c          | 39 +++++++++++++++++++++
+ 12 files changed, 170 insertions(+), 13 deletions(-)
+
+diff --git a/docs/drivers/kosmickrisp.rst b/docs/drivers/kosmickrisp.rst
+index 34479db..036066e 100644
+--- a/docs/drivers/kosmickrisp.rst
++++ b/docs/drivers/kosmickrisp.rst
+@@ -94,6 +94,15 @@ whenever Metal reports placement sparse support (Apple7 and later GPUs on
+ macOS 26.4 or later). No environment variable controls it. Texel buffer views of
+ sparse buffers and sparse 3D images are not supported.
+ 
++With sparse support the driver reports two identical memory types. Sparse
++buffers and images list only the second in ``memoryTypeBits``, and only memory
++of that type is rounded to the 64 KiB sparse page and can be bound to them;
++``vkQueueBindSparse`` refuses memory of any other type. Imported memory is the
++second type only when it is a heap of that type exported from this driver:
++the memory type bits of ``vkGetMemoryMetalHandlePropertiesEXT`` and
++``vkGetMemoryHostPointerPropertiesEXT`` leave it out for any other heap or
++host allocation, and importing one as that type fails.
++
+ ``shaderResourceResidency`` is not advertised: Metal reports the sampled
+ residency of images with storage usage for the wrong tiles, and a sparse image
+ may have both usages.
+diff --git a/src/kosmickrisp/bridge/mtl_heap.h b/src/kosmickrisp/bridge/mtl_heap.h
+index 0034f17..df3bf07 100644
+--- a/src/kosmickrisp/bridge/mtl_heap.h
++++ b/src/kosmickrisp/bridge/mtl_heap.h
+@@ -21,6 +21,10 @@ mtl_heap *mtl_new_heap(mtl_device *device, uint64_t size,
+                        enum mtl_resource_options resource_options,
+                        bool sparse_compatible);
+ 
++/* Whether the heap was created sparse compatible by mtl_new_heap. A heap
++ * from anywhere else is not known to be, and Metal cannot tell. */
++bool mtl_heap_is_sparse_capable(mtl_heap *heap);
++
+ /* Utils */
+ uint64_t mtl_heap_get_size(mtl_heap *heap);
+ 
+diff --git a/src/kosmickrisp/bridge/mtl_heap.m b/src/kosmickrisp/bridge/mtl_heap.m
+index b0f34ac..26f1efa 100644
+--- a/src/kosmickrisp/bridge/mtl_heap.m
++++ b/src/kosmickrisp/bridge/mtl_heap.m
+@@ -11,6 +11,14 @@
+ #include "kk_image_layout.h"
+ 
+ #include <Metal/MTLHeap.h>
++#include <objc/runtime.h>
++
++/* Marks the heaps created sparse compatible. Metal does not let a client read
++ * maxCompatiblePlacementSparsePageSize back from a heap, so the driver
++ * remembers which of its heaps were created with it. The mark lives on the
++ * heap object, so it follows the heap through export and import and ends
++ * with it. */
++static const char sparse_capable_key = 0;
+ 
+ /* Creation */
+ mtl_heap *
+@@ -26,7 +34,22 @@ mtl_new_heap(mtl_device *device, uint64_t size,
+       descriptor.sparsePageSize = MTLSparsePageSize16;
+       if (sparse_compatible)
+          descriptor.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize64;
+-      return [dev newHeapWithDescriptor:descriptor];
++      id<MTLHeap> heap = [dev newHeapWithDescriptor:descriptor];
++      if (heap != nil && sparse_compatible)
++         objc_setAssociatedObject(heap, &sparse_capable_key, @YES,
++                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++      return heap;
++   }
++}
++
++bool
++mtl_heap_is_sparse_capable(mtl_heap *heap)
++{
++   @autoreleasepool {
++      if (heap == NULL)
++         return false;
++      return [objc_getAssociatedObject((id)heap, &sparse_capable_key)
++         boolValue];
+    }
+ }
+ 
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_heap.c b/src/kosmickrisp/bridge/stubs/mtl_heap.c
+index 3d1937c..0c026b9 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_heap.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_heap.c
+@@ -14,6 +14,12 @@ mtl_new_heap(mtl_device *device, uint64_t size,
+    return NULL;
+ }
+ 
++bool
++mtl_heap_is_sparse_capable(mtl_heap *heap)
++{
++   return false;
++}
++
+ /* Utils */
+ uint64_t
+ mtl_heap_get_size(mtl_heap *heap)
+diff --git a/src/kosmickrisp/vulkan/kk_bo.c b/src/kosmickrisp/vulkan/kk_bo.c
+index 5902d17..b520dec 100644
+--- a/src/kosmickrisp/vulkan/kk_bo.c
++++ b/src/kosmickrisp/vulkan/kk_bo.c
+@@ -21,6 +21,15 @@
+ VkResult
+ kk_alloc_bo(struct kk_device *dev, struct vk_object_base *log_obj,
+             uint64_t size_B, uint64_t align_B, struct kk_bo **bo_out)
++{
++   return kk_alloc_sparse_capable_bo(dev, log_obj, size_B, align_B, false,
++                                     bo_out);
++}
++
++VkResult
++kk_alloc_sparse_capable_bo(struct kk_device *dev, struct vk_object_base *log_obj,
++                           uint64_t size_B, uint64_t align_B,
++                           bool sparse_capable, struct kk_bo **bo_out)
+ {
+    VkResult result = VK_SUCCESS;
+    struct kk_physical_device *pdev = kk_device_physical(dev);
+@@ -53,11 +62,10 @@ kk_alloc_bo(struct kk_device *dev, struct vk_object_base *log_obj,
+             "Allocation could potentially trigger a known kernel panic");
+    }
+ 
+-   /* Any allocation may back a sparse resource, but only pay for the sparse
+-    * page rounding when the application asked for sparse binding. */
+-   mtl_heap *handle =
+-      mtl_new_heap(dev->mtl_handle, size_B, KK_MTL_RESOURCE_OPTIONS,
+-                   dev->vk.enabled_features.sparseBinding);
++   /* Only memory of the sparse memory type can back a sparse resource. The
++    * rest does not pay for the sparse page rounding. */
++   mtl_heap *handle = mtl_new_heap(dev->mtl_handle, size_B,
++                                   KK_MTL_RESOURCE_OPTIONS, sparse_capable);
+    if (handle == NULL) {
+       result = vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY, "%m");
+       goto fail_heap;
+@@ -78,6 +86,7 @@ kk_alloc_bo(struct kk_device *dev, struct vk_object_base *log_obj,
+ 
+    bo->mtl_handle = handle;
+    bo->size_B = size_B;
++   bo->sparse_capable = sparse_capable;
+    bo->map = map;
+    bo->gpu = mtl_buffer_get_gpu_address(map);
+    bo->cpu = mtl_get_contents(map);
+diff --git a/src/kosmickrisp/vulkan/kk_bo.h b/src/kosmickrisp/vulkan/kk_bo.h
+index d1590b9..3da25a5 100644
+--- a/src/kosmickrisp/vulkan/kk_bo.h
++++ b/src/kosmickrisp/vulkan/kk_bo.h
+@@ -21,6 +21,9 @@ struct kk_bo {
+    mtl_heap *mtl_handle;
+    mtl_buffer *map;
+    uint64_t size_B;
++   /* The heap can back sparse resources: kk_alloc_sparse_capable_bo made it so,
++    * or it is an imported heap that mtl_heap_is_sparse_capable vouches for */
++   bool sparse_capable;
+    uint64_t gpu; // GPU address
+    void *cpu;    // CPU address
+ };
+@@ -34,6 +37,14 @@ struct kk_ptr {
+    uint32_t offset;
+ };
+ 
++/* sparse_capable rounds the heap to the sparse page size and lets sparse
++ * resources map its pages, which costs up to a page of memory per heap. Only
++ * memory of the sparse memory type needs it. */
++VkResult kk_alloc_sparse_capable_bo(struct kk_device *dev,
++                                    struct vk_object_base *log_obj,
++                                    uint64_t size_B, uint64_t align_B,
++                                    bool sparse_capable, struct kk_bo **bo_out);
++
+ VkResult kk_alloc_bo(struct kk_device *dev, struct vk_object_base *log_obj,
+                      uint64_t size_B, uint64_t align_B, struct kk_bo **bo_out);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_buffer.c b/src/kosmickrisp/vulkan/kk_buffer.c
+index 91bb3c3..00ab6fe 100644
+--- a/src/kosmickrisp/vulkan/kk_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_buffer.c
+@@ -103,7 +103,8 @@ kk_GetDeviceBufferMemoryRequirements(
+    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){
+       .size = align64(pInfo->pCreateInfo->size, alignment),
+       .alignment = alignment,
+-      .memoryTypeBits = BITFIELD_MASK(pdev->mem_type_count),
++      .memoryTypeBits = kk_resource_memory_types(
++         pdev, pInfo->pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT),
+    };
+ 
+    vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {
+diff --git a/src/kosmickrisp/vulkan/kk_device_memory.c b/src/kosmickrisp/vulkan/kk_device_memory.c
+index 797175e..83d0cc8 100644
+--- a/src/kosmickrisp/vulkan/kk_device_memory.c
++++ b/src/kosmickrisp/vulkan/kk_device_memory.c
+@@ -57,8 +57,10 @@ kk_GetMemoryMetalHandlePropertiesEXT(
+    default:
+       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+    }
+-   pMemoryMetalHandleProperties->memoryTypeBits =
+-      BITFIELD_MASK(pdev->mem_type_count);
++   /* Metal cannot tell whether a heap can back sparse resources. Only a heap
++    * this driver created that way is offered as the sparse memory type. */
++   pMemoryMetalHandleProperties->memoryTypeBits = kk_imported_memory_types(
++      pdev, mtl_heap_is_sparse_capable((mtl_heap *)pHandle));
+ 
+    return VK_SUCCESS;
+ }
+@@ -80,8 +82,9 @@ kk_GetMemoryHostPointerPropertiesEXT(
+    default:
+       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+    }
++   /* Host memory cannot back sparse resources */
+    pMemoryHostPointerProperties->memoryTypeBits =
+-      BITFIELD_MASK(pdev->mem_type_count);
++      kk_imported_memory_types(pdev, false);
+ 
+    return VK_SUCCESS;
+ }
+@@ -91,6 +94,7 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
+                   const VkAllocationCallbacks *pAllocator, VkDeviceMemory *pMem)
+ {
+    VK_FROM_HANDLE(kk_device, dev, device);
++   struct kk_physical_device *pdev = kk_device_physical(dev);
+    struct kk_device_memory *mem;
+    VkResult result = VK_SUCCESS;
+    const VkImportMemoryMetalHandleInfoEXT *metal_info = vk_find_struct_const(
+@@ -112,6 +116,19 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
+    bool import_metal = metal_info && metal_info->handleType;
+    bool import_host = host_info && host_info->handleType;
+ 
++   /* Memory of the sparse type must be a heap that can back sparse resources,
++    * which only heaps this driver created that way are known to be. The
++    * property queries leave the type out of the others. */
++   bool sparse_type = pdev->sparse_mem_type != UINT8_MAX &&
++                      pAllocateInfo->memoryTypeIndex == pdev->sparse_mem_type;
++   if (sparse_type && (import_host || (import_metal &&
++                       !mtl_heap_is_sparse_capable(metal_info->handle)))) {
++      result = vk_errorf(&dev->vk.base, VK_ERROR_INVALID_EXTERNAL_HANDLE,
++                         "imported memory is not known to back sparse "
++                         "resources");
++      goto fail_alloc;
++   }
++
+    if (import_metal || import_host) {
+       mem->bo = CALLOC_STRUCT(kk_bo);
+       if (!mem->bo) {
+@@ -125,6 +142,7 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
+ 
+          /* We only support heaps since that's the backing for all our memory
+           * and simplifies implementation */
++         mem->bo->sparse_capable = sparse_type;
+          mem->bo->mtl_handle = mtl_retain(metal_info->handle);
+          mem->bo->map =
+             mtl_new_buffer_with_length(mem->bo->mtl_handle, mem->vk.size, 0u);
+@@ -142,8 +160,9 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
+       mem->bo->gpu = mtl_buffer_get_gpu_address(mem->bo->map);
+       mem->bo->cpu = mtl_get_contents(mem->bo->map);
+    } else {
+-      result =
+-         kk_alloc_bo(dev, &dev->vk.base, aligned_size, alignment, &mem->bo);
++      result = kk_alloc_sparse_capable_bo(
++         dev, &dev->vk.base, aligned_size, alignment,
++         sparse_type, &mem->bo);
+       if (result != VK_SUCCESS)
+          goto fail_alloc;
+    }
+diff --git a/src/kosmickrisp/vulkan/kk_image.c b/src/kosmickrisp/vulkan/kk_image.c
+index 8586bb7..60c9b66 100644
+--- a/src/kosmickrisp/vulkan/kk_image.c
++++ b/src/kosmickrisp/vulkan/kk_image.c
+@@ -804,7 +804,8 @@ kk_get_image_memory_requirements(struct kk_device *dev, struct kk_image *image,
+                                  VkMemoryRequirements2 *pMemoryRequirements)
+ {
+    struct kk_physical_device *pdev = kk_device_physical(dev);
+-   uint32_t memory_types = (1 << pdev->mem_type_count) - 1;
++   uint32_t memory_types = kk_resource_memory_types(
++      pdev, image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT);
+ 
+    /* Remove non host visible heaps from the types for host image copy in case
+     * of potential issues. This should be removed when we get ReBAR.
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index a790f13..770e1df 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -1306,6 +1306,17 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
+       .heapIndex = sysmem_heap_idx,
+    };
+ 
++   /* A copy of the type for the memory sparse resources bind. A resource says
++    * through memoryTypeBits where it may be bound, so sparse resources point
++    * at this type and every other allocation skips the sparse page rounding
++    * (kk_alloc_bo). The type comes last, so applications that take the first
++    * type that fits keep the plain one for everything else. */
++   pdev->sparse_mem_type = UINT8_MAX;
++   if (pdev->info.supports_sparse) {
++      pdev->sparse_mem_type = pdev->mem_type_count;
++      pdev->mem_types[pdev->mem_type_count++] = pdev->mem_types[0];
++   }
++
+    assert(pdev->mem_heap_count <= ARRAY_SIZE(pdev->mem_heaps));
+    assert(pdev->mem_type_count <= ARRAY_SIZE(pdev->mem_types));
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.h b/src/kosmickrisp/vulkan/kk_physical_device.h
+index ebd79bc..1b0884a 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.h
++++ b/src/kosmickrisp/vulkan/kk_physical_device.h
+@@ -75,6 +75,9 @@ struct kk_physical_device {
+    VkMemoryType mem_types[3];
+    uint8_t mem_heap_count;
+    uint8_t mem_type_count;
++   /* Memory type of the memory sparse resources bind, or UINT8_MAX without
++    * sparse support. Only its heaps pay for the sparse page rounding. */
++   uint8_t sparse_mem_type;
+ 
+    // Emulated binary sync type
+    struct vk_sync_binary_type sync_binary_type;
+@@ -84,6 +87,27 @@ struct kk_physical_device {
+    uint8_t queue_family_count;
+ };
+ 
++/* The memory types a resource created with these sparse flags may bind. */
++static inline uint32_t
++kk_resource_memory_types(const struct kk_physical_device *pdev, bool sparse)
++{
++   return sparse && pdev->sparse_mem_type != UINT8_MAX
++             ? BITFIELD_BIT(pdev->sparse_mem_type)
++             : BITFIELD_MASK(pdev->mem_type_count);
++}
++
++/* The memory types memory imported from outside may take. It is not known to
++ * be sparse capable unless it is a heap this driver created that way. */
++static inline uint32_t
++kk_imported_memory_types(const struct kk_physical_device *pdev,
++                         bool sparse_capable)
++{
++   uint32_t types = BITFIELD_MASK(pdev->mem_type_count);
++   if (!sparse_capable && pdev->sparse_mem_type != UINT8_MAX)
++      types &= ~BITFIELD_BIT(pdev->sparse_mem_type);
++   return types;
++}
++
+ static inline uint32_t
+ kk_min_cbuf_alignment()
+ {
+diff --git a/src/kosmickrisp/vulkan/kk_sparse.c b/src/kosmickrisp/vulkan/kk_sparse.c
+index 055fac8..49b6045 100644
+--- a/src/kosmickrisp/vulkan/kk_sparse.c
++++ b/src/kosmickrisp/vulkan/kk_sparse.c
+@@ -450,6 +450,39 @@ kk_sparse_alloc_uploads(struct kk_sparse_barrier *barrier,
+    return VK_SUCCESS;
+ }
+ 
++/* Only memory of the sparse memory type has heaps Metal can map pages from */
++static bool
++kk_sparse_memory_ok(VkDeviceMemory memory)
++{
++   VK_FROM_HANDLE(kk_device_memory, mem, memory);
++   return !mem || mem->bo->sparse_capable;
++}
++
++static bool
++kk_sparse_binds_ok(const struct vk_queue_submit *submit)
++{
++   for (uint32_t i = 0; i < submit->buffer_bind_count; i++) {
++      const VkSparseBufferMemoryBindInfo *info = &submit->buffer_binds[i];
++      for (uint32_t j = 0; j < info->bindCount; j++)
++         if (!kk_sparse_memory_ok(info->pBinds[j].memory))
++            return false;
++   }
++   for (uint32_t i = 0; i < submit->image_opaque_bind_count; i++) {
++      const VkSparseImageOpaqueMemoryBindInfo *info =
++         &submit->image_opaque_binds[i];
++      for (uint32_t j = 0; j < info->bindCount; j++)
++         if (!kk_sparse_memory_ok(info->pBinds[j].memory))
++            return false;
++   }
++   for (uint32_t i = 0; i < submit->image_bind_count; i++) {
++      const VkSparseImageMemoryBindInfo *info = &submit->image_binds[i];
++      for (uint32_t j = 0; j < info->bindCount; j++)
++         if (!kk_sparse_memory_ok(info->pBinds[j].memory))
++            return false;
++   }
++   return true;
++}
++
+ VkResult
+ kk_queue_prepare_sparse(struct kk_queue *queue,
+                         const struct vk_queue_submit *submit,
+@@ -460,6 +493,12 @@ kk_queue_prepare_sparse(struct kk_queue *queue,
+        !submit->image_bind_count)
+       return VK_SUCCESS;
+ 
++   /* Refuse before anything waits, like an allocation failure below */
++   if (!kk_sparse_binds_ok(submit))
++      return vk_errorf(queue, VK_ERROR_UNKNOWN,
++                       "sparse bind of memory that is not of the sparse "
++                       "memory type");
++
+    struct kk_device *dev = kk_queue_device(queue);
+    struct kk_sparse_barrier *barrier = calloc(1, sizeof(*barrier));
+    if (!barrier)

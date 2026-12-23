@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vanc <588742+vanc@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 06:56:18 +0000
+Subject: [PATCH 29/30] kk: Report task and mesh in the subgroup stage masks
+
+subgroupSupportedStages and requiredSubgroupSizeStages listed compute and
+fragment only, while subgroupSupportedOperations promises every operation
+the device has. A witness runs vote, ballot (with bit counts), arithmetic
+(add, inclusive and exclusive scans, min, max, xor), shuffle (plain, xor,
+up, down), broadcast, quad, clustered (add, min, max, xor at cluster sizes
+1 to 16), rotate and clustered rotate operations, and a barrier plus a
+reduction across subgroups, in task, mesh and compute shaders of 32, 64
+and 128 invocations (one, two and four subgroups), and checks every
+invocation's results against the values it computes on the host. The
+compute runs are the control. All pass in all three stages, so add the
+task and mesh stages whenever the device advertises VK_EXT_mesh_shader.
+---
+ src/kosmickrisp/vulkan/kk_physical_device.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 770e1df..142fb8d 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -708,7 +708,10 @@ kk_get_device_properties(
+       /* Vulkan 1.1 properties */
+       .subgroupSize = 32,
+       .subgroupSupportedStages =
+-         VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
++         VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
++         (supported_extensions->EXT_mesh_shader
++             ? VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT
++             : 0),
+       .subgroupSupportedOperations =
+          VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
+          VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT |
+@@ -791,7 +794,10 @@ kk_get_device_properties(
+       .maxSubgroupSize = 32,
+       .maxComputeWorkgroupSubgroups = pdev->info.max_workgroup_invocations / 32,
+       .requiredSubgroupSizeStages =
+-         VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
++         VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
++         (supported_extensions->EXT_mesh_shader
++             ? VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT
++             : 0),
+       .maxInlineUniformBlockSize = KK_MAX_INLINE_UNIFORM_BLOCK_SIZE,
+       .maxPerStageDescriptorInlineUniformBlocks = 32,
+       .maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 32,

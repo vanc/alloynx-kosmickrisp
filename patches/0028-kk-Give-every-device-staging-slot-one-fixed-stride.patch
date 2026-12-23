@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vanc <588742+vanc@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 06:56:18 +0000
+Subject: [PATCH 28/30] kk: Give every device-staging slot one fixed stride
+
+Mesh shaders whose outputs do not fit in threadgroup memory stage them in
+slots of one device buffer shared by every mesh pipeline. A slot was
+sizeof(KKMeshStaging) of its own shader, so two such shaders drawn at the
+same time had slots of different sizes over the same bytes: slot 2 of one
+overlapped slots of the other, which hold different locks. Slots are now
+MSL_MESH_STAGING_STRIDE (64 KiB) apart for every shader, and a static
+assertion in the generated code refuses a shader whose slot would not fit.
+
+The specification counts at most 32 KiB of outputs
+(maxMeshOutputMemorySize). The slot holds more than that count: the clip and
+cull distances forwarded to the fragment shader (at most 8 KiB), a default
+point size and a cull flag (at most 4 KiB each, from alignment), the cull
+distances (at most 8 KiB), the indices (at most 768 bytes) and two counters.
+The sum stays under 64 KiB, and the static assertion refuses a slot that does
+not fit.
+
+The buffer holds 512 slots instead of up to 4096. Two mesh pipelines that
+stage their outputs, drawn back to back with up to 253 million fragments
+checked, took the same time either way on an M4 Max (1563 ms and 1548 ms).
+---
+ src/kosmickrisp/compiler/msl_iomap.c  | 17 +++++++----------
+ src/kosmickrisp/compiler/nir_to_msl.h | 10 ++++++++++
+ 2 files changed, 17 insertions(+), 10 deletions(-)
+
+diff --git a/src/kosmickrisp/compiler/msl_iomap.c b/src/kosmickrisp/compiler/msl_iomap.c
+index 98b4ef9..6976e1b 100644
+--- a/src/kosmickrisp/compiler/msl_iomap.c
++++ b/src/kosmickrisp/compiler/msl_iomap.c
+@@ -305,6 +305,8 @@ mesh_output_blocks(nir_shader *shader, struct nir_to_msl_ctx *ctx)
+    P(ctx, "    uint kk_mesh_vertex_count;\n");
+    P(ctx, "    uint kk_mesh_primitive_count;\n");
+    P(ctx, "};\n");
++   P(ctx, "static_assert(sizeof(KKMeshStaging) <= %uu, \"staging slot\");\n",
++     MSL_MESH_STAGING_STRIDE);
+ }
+ 
+ /* Adds a member to a C struct layout */
+@@ -752,13 +754,8 @@ msl_emit_io_blocks(struct nir_to_msl_ctx *ctx, nir_shader *shader)
+ static void
+ mesh_device_staging_var(struct nir_to_msl_ctx *ctx)
+ {
+-   P_IND(ctx,
+-         "constexpr uint kk_fitting_slots = %uu / sizeof(KKMeshStaging);\n",
+-         MSL_MESH_STAGING_SIZE);
+-   P_IND(ctx,
+-         "constexpr uint kk_slots = kk_fitting_slots < %uu ? kk_fitting_slots "
+-         ": %uu;\n",
+-         MSL_MESH_STAGING_LOCKS, MSL_MESH_STAGING_LOCKS);
++   P_IND(ctx, "constexpr uint kk_slots = %uu / %uu;\n", MSL_MESH_STAGING_SIZE,
++         MSL_MESH_STAGING_STRIDE);
+    P_IND(ctx, "uint kk_slot = (gl_WorkGroupID.x + gl_NumWorkGroups.x * "
+               "(gl_WorkGroupID.y + gl_NumWorkGroups.y * gl_WorkGroupID.z)) "
+               "%% kk_slots;\n");
+@@ -772,9 +769,9 @@ mesh_device_staging_var(struct nir_to_msl_ctx *ctx)
+    P_IND(ctx, "}\n");
+    P_IND(ctx, "threadgroup_barrier(mem_flags::mem_device);\n");
+    P_IND(ctx,
+-         "device KKMeshStaging &kk_staging = ((device KKMeshStaging *)"
+-         "(kk_mesh_staging + %uu))[kk_slot];\n",
+-         MSL_MESH_STAGING_LOCKS * 4u);
++         "device KKMeshStaging &kk_staging = *(device KKMeshStaging *)"
++         "(kk_mesh_staging + %uu + kk_slot * %uu);\n",
++         MSL_MESH_STAGING_LOCKS * 4u, MSL_MESH_STAGING_STRIDE);
+    P_IND(ctx, "device auto &kk_mesh_verts = kk_staging.kk_mesh_verts;\n");
+    if (msl_mesh_primitive_outputs(ctx->shader))
+       P_IND(ctx, "device auto &kk_mesh_prims = kk_staging.kk_mesh_prims;\n");
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.h b/src/kosmickrisp/compiler/nir_to_msl.h
+index f0bcb4f..a093fa5 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.h
++++ b/src/kosmickrisp/compiler/nir_to_msl.h
+@@ -31,6 +31,16 @@ struct nir_to_msl_options {
+ #define MSL_MESH_STAGING_BUFFER 3u
+ #define MSL_MESH_STAGING_LOCKS  4096u
+ #define MSL_MESH_STAGING_SIZE   (32u << 20)
++/* Every slot has this size, whatever shader uses it: shaders that run at the
++ * same time share the buffer, so a slot of one must not overlap the slot of
++ * another. The specification counts at most 32 KiB of outputs
++ * (maxMeshOutputMemorySize). The slot holds more than that count: the clip and
++ * cull distances forwarded to the fragment shader (at most 8 KiB), a default
++ * point size and a cull flag (at most 4 KiB each, from alignment), the cull
++ * distances (at most 8 KiB), the indices (at most 768 bytes) and two counters.
++ * The sum stays under 64 KiB, and the static assertion in the generated MSL
++ * refuses a shader whose slot does not fit. */
++#define MSL_MESH_STAGING_STRIDE (64u << 10)
+ #define MSL_MESH_STAGING_BO_SIZE                                               \
+    (MSL_MESH_STAGING_LOCKS * 4u + MSL_MESH_STAGING_SIZE)
+ 

@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vanc <588742+vanc@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 06:33:22 +0000
+Subject: [PATCH 26/30] kk: Enable sparse binding by default where Metal
+ supports it
+
+Sparse binding and residency were advertised only with
+MESA_KK_EXPERIMENTAL=sparse. Advertise the features whenever the device
+reports placement sparse support (Apple7 Macs on macOS 26.4 or later, which
+the bridge checks), with no environment variable, and drop the experimental
+flag. The documentation drops the flag and describes the feature.
+
+shaderResourceResidency stays off. Metal reports the sampled residency of
+images with storage usage for the wrong tiles (see kk_sparse.h), and a
+sparse image may have both usages, so the feature would answer wrongly for
+them. Nothing a sparse buffer or image needs depends on it.
+
+A witness shows that a bind waiting on a timeline value is applied after
+the work that sampled the old mapping, and that the same bind without the
+wait is applied before it.
+---
+ docs/drivers/kosmickrisp.rst                | 13 ++++++++++++-
+ src/kosmickrisp/vulkan/kk_debug.c           |  1 -
+ src/kosmickrisp/vulkan/kk_debug.h           |  2 --
+ src/kosmickrisp/vulkan/kk_physical_device.c |  6 ++++--
+ 4 files changed, 16 insertions(+), 6 deletions(-)
+
+diff --git a/docs/drivers/kosmickrisp.rst b/docs/drivers/kosmickrisp.rst
+index f664546..34479db 100644
+--- a/docs/drivers/kosmickrisp.rst
++++ b/docs/drivers/kosmickrisp.rst
+@@ -84,9 +84,20 @@ KosmicKrisp specific environment variables:
+   - ``custom_border`` to advertise ``VK_EXT_custom_border_color`` and ``VK_EXT_border_color_swizzle``.
+   - ``image_view_min_lod`` to advertise ``VK_EXT_image_view_min_lod`` for M1-M5 GPUs.
+   - ``mesh_shader`` to advertise ``VK_EXT_mesh_shader`` on M3 and later GPUs. Work in progress.
+-  - ``sparse`` to advertise sparse binding and sparse residency for buffers and 2D images on M3 and later GPUs. Texel buffer views of sparse buffers and sparse 3D images are not supported.
+   - ``optimize_e5r9g9b9`` to use allowGPUOptimizedContents with this format, which causes some CTS tests for vkCmdCopyImage() to fail
+ 
++Sparse resources
++****************
++
++Sparse binding and sparse residency of buffers and 2D images are advertised
++whenever Metal reports placement sparse support (Apple7 and later GPUs on
++macOS 26.4 or later). No environment variable controls it. Texel buffer views of
++sparse buffers and sparse 3D images are not supported.
++
++``shaderResourceResidency`` is not advertised: Metal reports the sampled
++residency of images with storage usage for the wrong tiles, and a sparse image
++may have both usages.
++
+ Contributions
+ *************
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_debug.c b/src/kosmickrisp/vulkan/kk_debug.c
+index 1d1f221..345f9cb 100644
+--- a/src/kosmickrisp/vulkan/kk_debug.c
++++ b/src/kosmickrisp/vulkan/kk_debug.c
+@@ -24,7 +24,6 @@ const struct debug_named_value experimental_flags[] = {
+    {"image_view_min_lod", KK_EXPERIMENTAL_IMAGE_VIEW_MIN_LOD},
+    {"optimize_e5b9g9r9", KK_EXPERIMENTAL_OPTIMIZE_E5B9G9R9},
+    {"mesh_shader", KK_EXPERIMENTAL_MESH_SHADER},
+-   {"sparse", KK_EXPERIMENTAL_SPARSE},
+    {NULL, 0},
+ };
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_debug.h b/src/kosmickrisp/vulkan/kk_debug.h
+index 5dfe471..6cde04f 100644
+--- a/src/kosmickrisp/vulkan/kk_debug.h
++++ b/src/kosmickrisp/vulkan/kk_debug.h
+@@ -28,8 +28,6 @@ enum kk_experimental {
+    KK_EXPERIMENTAL_OPTIMIZE_E5B9G9R9 = 1ull << 2,
+    /* Advertise VK_EXT_mesh_shader, work in progress */
+    KK_EXPERIMENTAL_MESH_SHADER = 1ull << 3,
+-   /* Advertise sparse binding and residency on M3 and later */
+-   KK_EXPERIMENTAL_SPARSE = 1ull << 4,
+ };
+ 
+ extern enum kk_experimental kk_mesa_experimental_flags;
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 0c59d9c..a790f13 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -269,7 +269,10 @@ kk_get_device_features(
+          info->supports_sparse &&
+          (info->supported_sample_counts & VK_SAMPLE_COUNT_8_BIT),
+       .sparseResidencyAliased = info->supports_sparse,
+-      .shaderResourceResidency = info->supports_sparse,
++      /* Not advertised: Metal reports the sampled residency of images with
++       * storage usage for the wrong tiles (kk_sparse.h), and a sparse image
++       * may have both usages. */
++      .shaderResourceResidency = false,
+       .shaderSampledImageArrayDynamicIndexing = true,
+       .shaderStorageBufferArrayDynamicIndexing = true,
+       .shaderStorageImageArrayDynamicIndexing = true,
+@@ -1145,7 +1148,6 @@ get_metal_limits(struct kk_physical_device *pdev)
+    /* Placement sparse is supported on Apple7 Macs with the runtime
+     * capability. The bridge also checks the API availability at macOS 26.4. */
+    pdev->info.supports_sparse =
+-      KK_EXPERIMENTAL(SPARSE) &&
+       mtl_device_supports_placement_sparse(pdev->mtl_dev_handle);
+ 
+    /* Determine the supported MSL version based on the OS. The version used to

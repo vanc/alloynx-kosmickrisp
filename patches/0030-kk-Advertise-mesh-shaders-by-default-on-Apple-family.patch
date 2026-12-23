@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vanc <588742+vanc@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 06:56:18 +0000
+Subject: [PATCH 30/30] kk: Advertise mesh shaders by default on Apple family 9
+ and later
+
+VK_EXT_mesh_shader needed MESA_KK_EXPERIMENTAL=mesh_shader. Advertise it
+whenever the device is Apple family 9 or later, the generation whose Metal
+supports indirect mesh arguments, which the extension requires, and drop
+the experimental flag. The limits the driver reports are unchanged. Three
+of them are below the Vulkan minimums: maxMeshOutputComponents (120 of
+128), maxTaskSharedMemorySize and maxTaskPayloadAndSharedMemorySize (32752
+of 32768 each). maxMeshOutputMemorySize is 32768, the minimum, but Metal
+refuses some valid mesh shaders: 256 vertices and 256 primitives with six
+vec4 and one vec3 vertex outputs count as exactly 32768 bytes by the
+specification and as 33792 by Metal, and pipeline creation fails. The
+comment on the limits and the documentation say so.
+
+The documentation drops the flag and describes the feature.
+---
+ docs/drivers/kosmickrisp.rst                | 13 ++++++++++++-
+ src/kosmickrisp/vulkan/kk_debug.c           |  1 -
+ src/kosmickrisp/vulkan/kk_debug.h           |  2 --
+ src/kosmickrisp/vulkan/kk_physical_device.c | 12 ++++++++----
+ 4 files changed, 20 insertions(+), 8 deletions(-)
+
+diff --git a/docs/drivers/kosmickrisp.rst b/docs/drivers/kosmickrisp.rst
+index 036066e..479787b 100644
+--- a/docs/drivers/kosmickrisp.rst
++++ b/docs/drivers/kosmickrisp.rst
+@@ -83,7 +83,6 @@ KosmicKrisp specific environment variables:
+ - ``MESA_KK_EXPERIMENTAL``: Enables advertising experimental features which may not provide full correctness or may negatively impact performance when enabled. Provide ``all`` to advertise all listed features.
+   - ``custom_border`` to advertise ``VK_EXT_custom_border_color`` and ``VK_EXT_border_color_swizzle``.
+   - ``image_view_min_lod`` to advertise ``VK_EXT_image_view_min_lod`` for M1-M5 GPUs.
+-  - ``mesh_shader`` to advertise ``VK_EXT_mesh_shader`` on M3 and later GPUs. Work in progress.
+   - ``optimize_e5r9g9b9`` to use allowGPUOptimizedContents with this format, which causes some CTS tests for vkCmdCopyImage() to fail
+ 
+ Sparse resources
+@@ -107,6 +106,18 @@ host allocation, and importing one as that type fails.
+ residency of images with storage usage for the wrong tiles, and a sparse image
+ may have both usages.
+ 
++Mesh shaders
++************
++
++``VK_EXT_mesh_shader`` is advertised on Apple GPU family 9 and later (M3 and
++later). No environment variable controls it. Three limits are still below the
++Vulkan minimums: ``maxMeshOutputComponents`` is 120 of 128, and
++``maxTaskSharedMemorySize`` and ``maxTaskPayloadAndSharedMemorySize`` are 32752
++of 32768. ``maxMeshOutputMemorySize`` is 32768, the minimum, but Metal refuses
++some valid mesh shaders: 256 vertices and 256 primitives with six vec4 and one
++vec3 vertex outputs count as exactly 32768 bytes by the specification and as
++33792 by Metal, and pipeline creation fails with ``VK_ERROR_INVALID_SHADER_NV``.
++
+ Contributions
+ *************
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_debug.c b/src/kosmickrisp/vulkan/kk_debug.c
+index 345f9cb..4108441 100644
+--- a/src/kosmickrisp/vulkan/kk_debug.c
++++ b/src/kosmickrisp/vulkan/kk_debug.c
+@@ -23,7 +23,6 @@ const struct debug_named_value experimental_flags[] = {
+    {"custom_border", KK_EXPERIMENTAL_CUSTOM_BORDER},
+    {"image_view_min_lod", KK_EXPERIMENTAL_IMAGE_VIEW_MIN_LOD},
+    {"optimize_e5b9g9r9", KK_EXPERIMENTAL_OPTIMIZE_E5B9G9R9},
+-   {"mesh_shader", KK_EXPERIMENTAL_MESH_SHADER},
+    {NULL, 0},
+ };
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_debug.h b/src/kosmickrisp/vulkan/kk_debug.h
+index 6cde04f..d29718a 100644
+--- a/src/kosmickrisp/vulkan/kk_debug.h
++++ b/src/kosmickrisp/vulkan/kk_debug.h
+@@ -26,8 +26,6 @@ enum kk_experimental {
+    /* Using allowGPUOptimizedContents for this format causes
+     * vkCmdCopyImage() tests in CTS to fail, but it is otherwise usable */
+    KK_EXPERIMENTAL_OPTIMIZE_E5B9G9R9 = 1ull << 2,
+-   /* Advertise VK_EXT_mesh_shader, work in progress */
+-   KK_EXPERIMENTAL_MESH_SHADER = 1ull << 3,
+ };
+ 
+ extern enum kk_experimental kk_mesa_experimental_flags;
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 142fb8d..839b477 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -191,8 +191,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
+       .EXT_memory_budget = true,
+       /* The extension requires indirect draws. Metal supports indirect mesh
+        * arguments on Apple9 and later, even though direct mesh works earlier. */
+-      .EXT_mesh_shader = KK_EXPERIMENTAL(MESH_SHADER) &&
+-                         pdev->info.gpu_apple_family >= 9,
++      .EXT_mesh_shader = pdev->info.gpu_apple_family >= 9,
+       .EXT_multi_draw = true,
+       .EXT_mutable_descriptor_type = true,
+       .EXT_nested_command_buffer = true,
+@@ -893,8 +892,13 @@ kk_get_device_properties(
+        * draws without task shader launch their grid in chunks, see
+        * KK_MESH_GRID_MAX_CHUNKS, and a draw whose task shader may emit such a
+        * grid runs those grids in chunks from a second draw, see struct
+-       * kk_task_grid. Some of these values are below the Vulkan minimums,
+-       * which is why mesh shaders are experimental. Multiview draws once per
++       * kk_task_grid. Three of these values are below the Vulkan minimums:
++       * maxMeshOutputComponents (120 of 128), maxTaskSharedMemorySize and
++       * maxTaskPayloadAndSharedMemorySize (32752 of 32768 each). Also,
++       * maxMeshOutputMemorySize does not hold: Metal refuses some valid mesh
++       * shaders, for instance 256 vertices and 256 primitives with six vec4
++       * and one vec3 vertex outputs, which the specification counts as
++       * exactly 32768 bytes and Metal as 33792. Multiview draws once per
+        * view, see kk_draw_mesh, but render pass clears go through vertex
+        * amplification, which bounds the view count. */
+       .maxTaskWorkGroupTotalCount = 1u << 22,

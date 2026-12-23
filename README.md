@@ -8,7 +8,8 @@ and **sparse residency** (sparse buffers and images). The series takes them from
 [saltignefer/kosmickrisp](https://github.com/saltignefer/kosmickrisp), with authorship and
 the original commit kept on every pick, plus small compatibility commits for the
 Mesa revision below, and a fix for undefined behaviour in the NIR to MSL integer
-arithmetic (0024; see below), and a fix for occlusion query counts that span render encoders (0025).
+arithmetic (0024; see below), a fix for occlusion query counts that span render encoders (0025), and
+the changes that turn mesh shaders and sparse residency on by default (0026 to 0030; see below).
 
 This repository holds patches, not a Mesa fork. Each patch is meant to go upstream; a
 patch leaves this series once Mesa has merged its change.
@@ -85,16 +86,59 @@ Building locally with `build.sh` is for development and evidence, not for the re
 | 0023 | kk: Flush sparse aliases across intra-encoder barriers | vanc | AlloyNX compatibility |
 | 0024 | kk: Compute wrapping integer ops unsigned in MSL | vanc | AlloyNX fix |
 | 0025 | kk: Accumulate occlusion results across render encoders | vanc | AlloyNX fix |
+| 0026 | kk: Enable sparse binding by default where Metal supports it | vanc | AlloyNX K-1 |
+| 0027 | kk: Round only sparse memory to sparse pages | vanc | AlloyNX fix |
+| 0028 | kk: Give every device-staging slot one fixed stride | vanc | AlloyNX K-2 |
+| 0029 | kk: Report task and mesh in the subgroup stage masks | vanc | AlloyNX K-9 |
+| 0030 | kk: Advertise mesh shaders by default on Apple family 9 and later | vanc | AlloyNX K-1 |
 
 ## Status
 
-- Mesh shaders and sparse residency are still opt-in in this series, through
-  `MESA_KK_EXPERIMENTAL=mesh_shader,sparse`.
-- AlloyNX's review of the series lists items to fix before AlloyNX enables those paths:
+- Sparse residency (0026) and mesh shaders (0030) are on by default, with no environment
+  variable, where the device supports them: placement sparse (Apple7 Macs, macOS 26.4 or
+  later) and Apple family 9 or later. `MESA_KK_EXPERIMENTAL` no longer has `sparse` or
+  `mesh_shader`.
+- Memory types: with sparse support the driver reports two identical memory types. Sparse
+  buffers and images list only the second as the type they bind (0027); only heaps of that
+  type are rounded to the 64 KiB sparse page, so other memory no longer pays for it.
+  Binding memory of the other type to a sparse resource is refused by `vkQueueBindSparse`
+  (buffer, opaque image and image binds). Applications must take the type of a sparse
+  resource from its `memoryTypeBits`. Imported memory is the sparse type only for a heap this
+  driver created as that type (it marks them; Metal cannot report a heap's sparse page
+  size): the Metal-handle query leaves the type out for any other heap, the host-pointer
+  query always, and importing such memory as that type fails.
+- `shaderResourceResidency` is not advertised (0026): Metal reports the sampled residency of
+  images with storage usage for the wrong tiles, and a sparse image may have both usages.
+  AlloyNX does not use the feature.
+- Sparse binding is on wherever Metal reports placement sparse support (Apple7 and later,
+  macOS 26.4 or later). Every witness ran on an M4 Max; M1 and M2 are untested.
+- Mesh staging slots are 64 KiB apart for every shader (0028), 512 slots in the staging
+  buffer. The specification counts at most 32 KiB of outputs (`maxMeshOutputMemorySize`).
+  The slot holds more than that count: the clip and cull distances forwarded to the
+  fragment shader (at most 8 KiB), a default point size and a cull flag (at most 4 KiB
+  each, from alignment), the cull distances (at most 8 KiB), the indices (at most 768
+  bytes) and two counters. The sum stays under 64 KiB, and a generated static assertion
+  refuses a slot that does not fit. A valid shader of 256 vertices with four vec4 outputs
+  and `gl_ClipDistance[8]` that the fragment shader reads counts 28672 bytes by the
+  specification and takes a slot of 37648 bytes (witness `limits_clip8b`). The behavioural
+  witness never failed with the old per-shader stride, not even with group counts chosen so
+  that the tail of one draw lands on the head of the next, so the race is unproven and the
+  patch rests on the structural check of the generated code.
+- Task and mesh are in both subgroup stage masks (0029), after witnesses of every operation
+  the driver reports (vote, ballot, arithmetic, shuffle, quad, clustered, rotate, clustered
+  rotate) in compute, task and mesh shaders of 32, 64 and 128 invocations.
+- Still open from AlloyNX's review of the series:
   - task-grid ordering and capacity;
-  - mesh limits below the Vulkan minimums;
-  - residency reporting for storage images;
-  - ordering of sparse binds against queue waits.
+  - mesh limits below the Vulkan minimums: `maxMeshOutputComponents` 120 of 128, and
+    `maxTaskSharedMemorySize` and `maxTaskPayloadAndSharedMemorySize` 32752 of 32768 each;
+  - `maxMeshOutputMemorySize` (32768) does not hold: a valid mesh shader of 256 vertices,
+    256 primitives, six vec4 and one vec3 vertex outputs counts as exactly 32768 bytes by
+    the specification, and Metal refuses it (33792 bytes against its limit of 32768) at
+    pipeline creation. The spec minimum is 32768, so the limit cannot be lowered.
+- Settled by witnesses: sparse binds that wait on a timeline value are applied after the
+  work that sampled the old mapping (the same bind without the wait is applied before it).
+  Unbound sparse reads return zero, with alpha 1 for R8, RG11B10, BC6H and R32_UINT and
+  alpha 0 for ASTC 8x8 sRGB.
 
 ## Integer wrap fix (0024)
 
@@ -113,6 +157,12 @@ predicated draw's arguments, for one) starts a new encoder that writes the same 
 only the last segment's samples survived. 0025 sets the render pass descriptor's visibility
 result type to accumulate (macOS 26), so every segment adds to the slot; the reset and the
 slot allocation already zero it before use.
+
+## Maintainer notes
+
+Upstream branches and merge requests are made from this series with `apply.sh`, never from a
+development branch: a development branch can carry commit identities that must not be
+published, and this series is the reviewed, scrubbed form.
 
 ## Licence
 
