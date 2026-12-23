@@ -130,6 +130,9 @@ if [[ -n "${MESA_SRC:-}" ]]; then
         fail "MESA_SRC=$MESA_SRC does not have $mesa_base"
     git clone --local --no-hardlinks --no-checkout "$MESA_SRC" "$source_checkout" \
         > "$evidence/clone.log" 2>&1
+    # --no-checkout leaves the index empty, which apply.sh reads as a dirty tree
+    git -C "$source_checkout" checkout -q --detach "$mesa_base" >> "$evidence/clone.log" 2>&1 ||
+        fail "checking out $mesa_base failed: $evidence/clone.log"
 else
     git init -q "$source_checkout" > "$evidence/clone.log" 2>&1
     git -C "$source_checkout" fetch --depth 1 "$mesa_url" "$mesa_base" \
